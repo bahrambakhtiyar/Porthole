@@ -100,6 +100,8 @@ Every switch, message and option: [Using Porthole in detail](docs/design.md#usin
 
 Porthole is a small web server written with Python's standard library only. It serves two pages, one for you and one for viewers, and passes the short set-up messages between your browser and theirs. The picture goes straight from browser to browser over WebRTC, never through the server. More in [docs/design.md](docs/design.md).
 
+Porthole is built by Bahram Bakhtiyar with help from Claude, Anthropic's AI.
+
 ## Troubleshooting
 
 <details>
