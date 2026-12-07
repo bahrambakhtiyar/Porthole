@@ -616,6 +616,13 @@ def make_server(
                 return self.events(query)
             return self.send(404, _message_page("Not found", "Ask the person sharing for the link."))
 
+        def do_HEAD(self):
+            """As GET, without the body (send() leaves it out). Never an event stream, which has no end."""
+            url = _split(self.path)
+            if url is not None and url.path == "/events":
+                return self.send(405, extra={"Allow": "GET"})
+            return self.do_GET()
+
         def easy_on(self) -> bool:
             return bool(discovery and discovery.state()["enabled"])
 
@@ -848,7 +855,7 @@ def make_server(
             if hub.role_of(peer_id) == "sharer" and not self.local():
                 return self.send_json(403, {"error": "local only"})
             try:
-                hub.send(peer_id, body)
+                hub.send(peer_id, body, client_ip=self.client_ip())
             except HubError as err:
                 return self.send_json(err.status, {"error": err.reason})
             return self.send(204)

@@ -19,6 +19,8 @@ TYPE_ANY = 255
 CLASS_IN = 1
 TOP_BIT = 0x8000  # cache-flush in answers, unicast-response in questions
 LEGACY_TTL = 10  # RFC 6762 section 6.7: answers to one-shot queries live at most 10 s
+MAX_NAME = 255  # RFC 1035: bytes in a name on the wire, length bytes and the final 0 included
+MULTICAST_GAP = 1.0  # RFC 6762 section 6: the same answer goes to the group at most once a second
 
 
 def encode_name(name: str) -> bytes:
@@ -37,6 +39,7 @@ def read_name(packet: bytes, offset: int) -> tuple[str, int]:
     pos = offset
     end = None
     jumps = 0
+    size = 1  # the final 0
     while True:
         if pos >= len(packet):
             raise ValueError("name runs past the packet")
@@ -57,6 +60,9 @@ def read_name(packet: bytes, offset: int) -> tuple[str, int]:
             continue
         if length & 0xC0:
             raise ValueError("bad label length")
+        size += 1 + length
+        if size > MAX_NAME:  # also keeps a crafted query from making us read thousands of labels
+            raise ValueError("name too long")
         pos += 1
         if pos + length > len(packet):
             raise ValueError("label runs past the packet")
@@ -85,6 +91,12 @@ def parse_questions(packet: bytes) -> list[tuple[str, int, bool]]:
     except ValueError:
         return []
     return questions
+
+
+def _is_probe(packet: bytes) -> bool:
+    """A query with records in its authority section: a device probing for a name (RFC 6762 section 8.1), which the
+    name's owner answers at once."""
+    return len(packet) >= 12 and struct.unpack(">H", packet[8:10])[0] > 0
 
 
 def a_record(name: str, ip: str, ttl: int, cache_flush: bool = True) -> bytes:
@@ -138,8 +150,11 @@ def answer(
         # A plain DNS client asking the mDNS address directly: answer it like DNS.
         found = records(LEGACY_TTL, cache_flush=False)
         qid = struct.unpack(">H", packet[:2])[0]
-        header = struct.pack(">HHHHHH", qid, 0x8400, len(wanted), len(found), 0, 0)
-        questions = b"".join(encode_name(name) + struct.pack(">HH", q[1], CLASS_IN) for q in wanted)
+        # Each kind of question once: repeated ones would make the reply several times the query, sent to whatever
+        # address the query claims to come from.
+        kinds = list(dict.fromkeys(q[1] for q in wanted))
+        header = struct.pack(">HHHHHH", qid, 0x8400, len(kinds), len(found), 0, 0)
+        questions = b"".join(encode_name(name) + struct.pack(">HH", kind, CLASS_IN) for kind in kinds)
         return [(header + questions + b"".join(found), source)]
     found = records(120, cache_flush=True)
     return [(struct.pack(">HHHHHH", 0, 0x8400, 0, len(found), 0, 0) + b"".join(found), multicast)]
@@ -185,6 +200,7 @@ class Announcer:
         join: bool = True,
         probe: bool = True,
         socket_factory=socket.socket,
+        clock=time.monotonic,
     ):
         self.base = name
         self.name = name
@@ -198,6 +214,8 @@ class Announcer:
         self._thread: threading.Thread | None = None
         self._timer: threading.Timer | None = None
         self._running = False
+        self._clock = clock
+        self._multicast_at: dict[bytes, float] = {}  # answer sent to the group -> when
 
     @property
     def hostname(self) -> str:
@@ -290,11 +308,22 @@ class Announcer:
                 time.sleep(0.05)  # one bad packet (e.g. a Windows ICMP reset): keep serving
                 continue
             for payload, destination in answer(data, source, self.hostname, self.ip, (self.group, self.port)):
+                if destination == (self.group, self.port) and not _is_probe(data) and self._sent_lately(payload):
+                    continue
                 try:
                     sock.sendto(payload, destination)
                 except OSError:
                     pass
         self._running = False
+
+    def _sent_lately(self, payload: bytes) -> bool:
+        """Whether this answer went to the group less than MULTICAST_GAP ago; if not, it counts as sent now."""
+        now = self._clock()
+        last = self._multicast_at.get(payload)
+        if last is not None and now - last < MULTICAST_GAP:
+            return True
+        self._multicast_at[payload] = now
+        return False
 
     def _announce(self, ttl: int) -> None:
         sock = self._sock

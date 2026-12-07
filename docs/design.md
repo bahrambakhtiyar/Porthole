@@ -661,3 +661,12 @@ The last seven visible changes were agreed on 26 Nov 2026, and with them three p
 - **The viewer's Sound button** follows the picture whatever muted it (`volumechange`): the iPhone's own full-screen player and Firefox's picture-in-picture have mute buttons of their own.
 - **Docs:** the waiting page takes the free slot by itself (README, the manual test), and the manual test of "Open in my browser keeps this run's choices" restarts with `--browser-tab`, so the browser tab is the run's first page.
 
+
+# Code review fixes (7 Dec 2026)
+
+- **A viewer's messages only from its own device.** `/signal` took a viewer's id alone, and ids travel in plain HTTP on the Wi-Fi, so another device that saw one could answer the sharer's offers in that viewer's name and get the picture an approved device was given. The hub now refuses (403) a viewer's message from any address but the one it connected from, as it already did for a reconnect taking over a row.
+- **The easy address's mDNS responder**, three hardening points (LAN only):
+  - a name longer than 255 bytes on the wire (RFC 1035) is refused, so a crafted query whose questions point back at a long chain of labels no longer costs the responder about 0.2 s;
+  - the reply to a one-shot query names each kind of question once, so a query that repeats its question can't be bounced about three times larger to another device;
+  - the same answer goes to the group at most once a second (RFC 6762, section 6), except when another device probes for the name, which is answered at once.
+- **HEAD requests** get the page's headers without its body, instead of "501 Unsupported method"; an event stream answers 405.

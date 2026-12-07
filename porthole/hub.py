@@ -362,11 +362,15 @@ class Hub:
         except Empty:
             return None
 
-    def send(self, from_id: str, msg: dict) -> None:
+    def send(self, from_id: str, msg: dict, client_ip: str | None = None) -> None:
+        """`client_ip`: the address the message came from. A viewer's id travels in plain HTTP, so its messages count
+        only from the address it connected from (see _row_to_take_over)."""
         with self._lock:
             sender = self._peers.get(from_id)
             if sender is None:
                 raise HubError(404, "unknown peer")
+            if sender.role == "viewer" and client_ip is not None and client_ip != sender.client_ip:
+                raise HubError(403, "not from this device")
             kind = msg.get("type")
             if not isinstance(kind, str):
                 raise HubError(400, "type must be a string")
