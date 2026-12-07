@@ -46,6 +46,23 @@ class NameTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             read_name(packet, 12)
 
+    def test_names_over_255_bytes_are_rejected(self):
+        # RFC 1035: 255 bytes at most on the wire. Without the limit, one 9 KB query with hundreds of questions pointing
+        # at a long chain of labels kept the responder busy for about 0.2 s.
+        longest = b"\x3f" + b"a" * 63  # 64 bytes on the wire
+        fits = longest * 3 + b"\x3d" + b"a" * 61 + b"\x00"  # 255 bytes
+        self.assertEqual(len(read_name(fits, 0)[0]), 253)  # 4 labels and 3 dots
+        too_long = longest * 3 + b"\x3e" + b"a" * 62 + b"\x00"  # 256 bytes
+        with self.assertRaises(ValueError):
+            read_name(too_long, 0)
+
+    def test_the_limit_counts_labels_reached_through_pointers(self):
+        chain = b"\x01a" * 125 + b"\x00"  # 251 bytes: a name of its own that fits
+        packet = b"\x00" * 12 + chain + b"\x08porthole\xc0\x0c"  # "porthole" in front of it: 260 bytes
+        self.assertEqual(read_name(packet, 12)[1], 12 + len(chain))
+        with self.assertRaises(ValueError):
+            read_name(packet, 12 + len(chain))
+
 
 class QuestionTest(unittest.TestCase):
     def test_parse_questions(self):
@@ -117,6 +134,25 @@ class AnswerTest(unittest.TestCase):
         self.assertEqual(data[12:], question + nsec_record(NAME, 10, cache_flush=False))
 
     # --- one-shot (legacy unicast) queries only from the local network ---
+
+    def test_legacy_unicast_echoes_each_question_type_once(self):
+        # Repeated questions (as 2-byte pointers) were each copied into the reply in full: about 3.3 times the query,
+        # sent to whatever private address the query claimed to come from.
+        repeat = struct.pack(">HHH", 0xC00C, 1, 1)
+        packet = struct.pack(">HHHHHH", 7, 0, 60, 0, 0, 0) + encode_name(NAME) + struct.pack(">HH", 1, 1) + repeat * 59
+        (data, dest), = answer(packet, ("192.168.1.50", 40000), NAME, IP)
+        qid, _flags, qd, an, _ns, _ar = struct.unpack(">HHHHHH", data[:12])
+        self.assertEqual((qid, qd, an), (7, 1, 1))
+        self.assertLess(len(data), len(packet))
+        self.assertEqual(answers_for(data, NAME), [IP])
+
+    def test_legacy_unicast_keeps_one_a_and_one_aaaa_question(self):
+        questions = [(1, 1), (28, 1), (1, 1), (28, 1)]
+        body = b"".join(encode_name(NAME) + struct.pack(">HH", *q) for q in questions)
+        packet = struct.pack(">HHHHHH", 9, 0, len(questions), 0, 0, 0) + body
+        (data, _dest), = answer(packet, ("192.168.1.50", 40000), NAME, IP)
+        _qid, _flags, qd, an, _ns, _ar = struct.unpack(">HHHHHH", data[:12])
+        self.assertEqual((qd, an), (2, 2))
 
     def test_legacy_unicast_from_a_public_address_is_ignored(self):
         for source in (("8.8.8.8", 40000), ("100.64.1.2", 40000), ("not-an-ip", 40000)):
@@ -279,6 +315,36 @@ class AnnouncerTest(unittest.TestCase):
         self.assertTrue(announcer.alive)
         sock.close()
         self.assertTrue(wait_for(lambda: not announcer.alive))
+
+    def test_a_multicast_answer_is_not_repeated_within_a_second(self):
+        # RFC 6762 section 6: without this, every query (1,000 a second, say) was answered on the group at once.
+        now = [100.0]
+        name = NAME.replace("screen", "porthole")
+        sock = FakeSocket([(query(name), self.SOURCE)] * 3)
+        announcer = Announcer("porthole", IP, join=False, probe=False, clock=lambda: now[0])
+        announcer._open = lambda: sock
+        announcer.start()
+        self.addCleanup(announcer.stop)
+        self.assertTrue(wait_for(lambda: not sock.events))
+        time.sleep(0.05)
+        self.assertEqual(len(sock.sent), 1)
+        now[0] += 1.0
+        sock.events.append((query(name), self.SOURCE))
+        self.assertTrue(wait_for(lambda: len(sock.sent) == 2))
+
+    def test_one_shot_and_probe_answers_are_never_held_back(self):
+        now = [100.0]
+        name = NAME.replace("screen", "porthole")
+        probe = bytearray(query(name, qtype=TYPE_ANY))
+        probe[9] = 1  # an authority record: another device probing for our name, which we defend at once
+        events = [(query(name), self.SOURCE), (bytes(probe), self.SOURCE), (query(name, qid=5), ("192.168.1.50", 40000))]
+        events.append((query(name, qid=6), ("192.168.1.50", 40000)))
+        sock = FakeSocket(events)
+        announcer = Announcer("porthole", IP, join=False, probe=False, clock=lambda: now[0])
+        announcer._open = lambda: sock
+        announcer.start()
+        self.addCleanup(announcer.stop)
+        self.assertTrue(wait_for(lambda: len(sock.sent) == 4))
 
     def test_stop_ends_serving(self):
         announcer = self.loopback(probe=False)

@@ -87,6 +87,14 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(resp.status, 302)
         self.assertEqual(resp.getheader("Location"), "/share")
 
+    def test_head_gives_the_headers_without_a_body(self):
+        self.start()
+        resp, body = self.request("HEAD", "/static/view.js")
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(body, "")
+        self.assertEqual(resp.getheader("Content-Type"), "text/javascript; charset=utf-8")
+        self.assertEqual(int(resp.getheader("Content-Length")), len((WEB / "view.js").read_bytes()))
+
     def test_root_for_lan_client_is_404(self):
         self.start(is_local=lambda ip: False)
         resp, body = self.request("GET", "/")
@@ -1438,6 +1446,23 @@ class ServerTest(unittest.TestCase):
     def test_signal_deep_json_400(self):
         self.start()
         self.assertEqual(self.signal("v-x", "[" * 60000)[0].status, 400)
+
+    def test_viewer_signal_only_from_the_viewers_own_address(self):
+        # A viewer's id travels in plain HTTP: another device that saw it could answer offers in its name and take
+        # the picture an approved device was given.
+        phone, other = "127.0.0.2", "127.0.0.3"
+        self.start(is_local=lambda ip: ip == "127.0.0.1")
+        self.other_devices(phone, other)
+        viewer = self.open_events("viewer", source=phone)
+        vid = self.read_event(viewer)["id"]
+        sharer = self.open_events("sharer")
+        self.read_event(sharer)
+        body = json.dumps({"to": "sharer", "type": "ready"})
+        path = f"/signal?room=room1&id={vid}"
+        resp, _ = self.request("POST", path, body=body, source=other)
+        self.assertEqual(resp.status, 403)
+        self.assertEqual(self.request("POST", path, body=body, source=phone)[0].status, 204)
+        self.assertEqual(self.read_event(sharer), {"type": "ready", "from": vid})  # only the phone's own got through
 
     def test_sharer_signal_refused_from_lan(self):
         local = {"yes": True}
