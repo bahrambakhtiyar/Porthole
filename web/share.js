@@ -1,5 +1,5 @@
 import { Signal, createPeer } from '/static/signal.js';
-import { LEVELS, newTuner, decide, senderSample } from '/static/quality.js';
+import { LEVELS, newTuner, decide, senderSample, weakBadge, afterSample } from '/static/quality.js';
 import { loadSettings, withEasy, withAsk, easyLine, easyView } from '/static/settings.js';
 import {
   nextNumber,
@@ -550,6 +550,7 @@ function newViewer(id, device, client, code, joined, number, address) {
     mode: 'auto',
     tuner: newTuner(),
     sample: null,
+    weak: weakBadge(), // the row's Weak signal, held 2-on / 3-off like the viewer's own badge
     appliedLevel: -1,
     restartAt: 0,
     recoverTimer: null,
@@ -745,6 +746,10 @@ function watchLink(viewer, link) {
     clearTimeout(viewer.recoverTimer);
     if (state === 'connected') {
       viewer.state = 'watching';
+      // A fresh start for the samples (the start-up grace and the loss count) and the row's Weak signal: after an
+      // ICE restart WebRTC may find the bandwidth again from the start. The tuner keeps its level.
+      viewer.sample = null;
+      viewer.weak = weakBadge();
     } else if (state === 'disconnected') {
       viewer.state = 'connecting';
       viewer.recoverTimer = setTimeout(() => recover(viewer, link), 3000);
@@ -784,6 +789,7 @@ async function offerTo(id) {
   viewer.link = link;
   viewer.state = 'connecting';
   viewer.sample = null;
+  viewer.weak = weakBadge();
   viewer.appliedLevel = -1;
   viewer.restartAt = 0;
   watchLink(viewer, link);
@@ -831,7 +837,7 @@ async function tune() {
       const stats = await link.pc.getStats();
       if (viewer.link !== link) continue;
       viewer.sample = senderSample(viewer.sample, stats, performance.now());
-      viewer.tuner = decide(viewer.tuner, viewer.sample, viewer.mode);
+      ({ tuner: viewer.tuner, weak: viewer.weak } = afterSample(viewer, viewer.sample, viewer.mode));
       if (viewer.appliedLevel !== viewer.tuner.level) applyLevel(viewer);
     } catch {
       // stats unavailable this round

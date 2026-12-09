@@ -545,8 +545,16 @@ async function main() {
     );
     check((await activeId(sharer)) === `viewer-${code2}`, `focus left the allowed row for "${await activeId(sharer)}"`);
     const watchingRow = await axNodeOf(sharer, `#viewer-${code2}`);
-    check(new RegExp(`^${name}, code ${code2}, (Watching|Weak signal)$`).test(watchingRow.name) && quietRow(watchingRow), `the focused watching row reads ${JSON.stringify(watchingRow)}`);
+    check(new RegExp(`^${name}, code ${code2}, Watching$`).test(watchingRow.name) && quietRow(watchingRow), `the focused watching row reads ${JSON.stringify(watchingRow)}`);
     log(`  Allow by keyboard: focus moves to the allowed row, which reads "${watchingRow.name}"`);
+    // Right after a device connects, WebRTC is still finding the bandwidth: on this machine's own network the row
+    // keeps saying Watching, not Weak signal for Chrome's own start-up ramp. Three 2 s samples.
+    for (let i = 0; i < 12; i += 1) {
+      const rowText = await sharer.eval(`document.getElementById('viewer-${code2}').textContent`);
+      check(!rowText.includes('Weak signal'), `viewer 2's row said Weak signal ${i / 2} s after it showed as watching`);
+      await sleep(500);
+    }
+    log('  the row keeps saying Watching while the connection settles');
 
     // The mini controls window (Document Picture-in-Picture), where this Chrome can open one: it needs a real click.
     const miniPart = (name) => `window.documentPictureInPicture.window.document.querySelector('[data-mini="${name}"]')`;
