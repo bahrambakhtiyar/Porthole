@@ -38,6 +38,24 @@ export function zoomAt(view, factor, px, py, stage, content) {
   return clampView({ scale, x: px - (px - view.x) * k, y: py - (py - view.y) * k }, stage, content);
 }
 
+// The window changed shape (a phone turned round, the address bar shown or hidden): keep the spot of the picture that
+// was in the middle of the stage in the middle, at the same zoom. The offsets alone would point at another part of it,
+// since the picture's place in the stage (`content`) changed.
+export function keepCentre(view, oldStage, oldContent, stage, content) {
+  if (!(oldContent.w > 0 && oldContent.h > 0 && view.scale > 0)) return clampView(view, stage, content);
+  const u = ((oldStage.w / 2 - view.x) / view.scale - oldContent.x) / oldContent.w;
+  const v = ((oldStage.h / 2 - view.y) / view.scale - oldContent.y) / oldContent.h;
+  return clampView(
+    {
+      scale: view.scale,
+      x: stage.w / 2 - view.scale * (content.x + u * content.w),
+      y: stage.h / 2 - view.scale * (content.y + v * content.h),
+    },
+    stage,
+    content,
+  );
+}
+
 export function panBy(view, dx, dy, stage, content) {
   return clampView({ scale: view.scale, x: view.x + dx, y: view.y + dy }, stage, content);
 }

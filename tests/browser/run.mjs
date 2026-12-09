@@ -110,6 +110,17 @@ async function tap(page, id) {
   await page.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
 }
 
+// A finger tap at a point, drifting `drift` px sideways before it lifts, as real taps do.
+async function fingerTap(page, point, drift = 0) {
+  await page.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+  if (drift) {
+    await sleep(16);
+    await page.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: point.x + drift, y: point.y }] });
+  }
+  await sleep(30);
+  await page.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+}
+
 async function waitForCorner(page, test, what, id = 'video') {
   const deadline = Date.now() + 15000;
   let blue = -1;
@@ -721,8 +732,33 @@ async function main() {
     await viewer1.waitFor(actualPressed, 'a tap on the shown bar to press 1:1', 3000);
     await tap(viewer1, 'actual');
     await viewer1.waitFor(`!(${actualPressed})`, 'a second tap on 1:1 to fit again', 3000);
-    await viewer1.send('Emulation.setTouchEmulationEnabled', { enabled: false });
     log('  the idle bar is hidden; the tap that brings it back presses nothing, the next one does');
+
+    // Double tap: fingers drift a few pixels while they tap, and the second tap lands near the first, not on it.
+    const spot = await viewer1.eval(`(() => {
+      const box = document.getElementById('video').getBoundingClientRect();
+      return { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height * 0.4) };
+    })()`);
+    const zoomIs = (scale) => `document.getElementById('video').style.transform.includes('scale(${scale})')`;
+    await sleep(400); // the 1:1 taps above are not the first tap of a double tap
+    await fingerTap(viewer1, spot, 4);
+    await sleep(120);
+    await fingerTap(viewer1, { x: spot.x + 30, y: spot.y }, 4);
+    await viewer1.waitFor(zoomIs(2.5), 'a double tap with a little drift to zoom in', 3000);
+    await sleep(400);
+    await fingerTap(viewer1, spot, 3);
+    await sleep(120);
+    await fingerTap(viewer1, spot, -3);
+    await viewer1.waitFor(zoomIs(1), 'a second double tap to fit again', 3000);
+    // A drag is not a tap: a drag and then one tap don't zoom.
+    await sleep(400);
+    await fingerTap(viewer1, spot, 20);
+    await sleep(120);
+    await fingerTap(viewer1, spot);
+    await sleep(500);
+    check((await viewOf(viewer1)).scale === 1, 'a drag followed by one tap zoomed in');
+    await viewer1.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    log('  a double tap zooms in and out though each finger drifts 3-4 px and the taps are 30 px apart; a drag is no tap');
 
     // Pause: viewers see the Paused card, their video keeps playing; Resume brings the picture back.
     const before = await waitForCorner(viewer1, (blue) => blue > 42, 'the test picture');

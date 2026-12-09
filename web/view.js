@@ -1,6 +1,6 @@
 import { Signal, createPeer, retrier, retryOnce } from '/static/signal.js';
 import { receiverSample, isWeak, weakBadge } from '/static/quality.js';
-import { contentRect, clampView, zoomAt, panBy, actualSizeScale, viewForKey } from '/static/zoom.js';
+import { contentRect, clampView, zoomAt, panBy, keepCentre, actualSizeScale, viewForKey } from '/static/zoom.js';
 import { keepViewerId, keptViewerId, pictureName, spokenState, wasRestarted } from '/static/view-helpers.js';
 
 const $ = (id) => document.getElementById(id);
@@ -566,7 +566,13 @@ let view = { scale: 1, x: 0, y: 0 };
 const pointers = new Map(); // pointer id -> last position
 let pinch = null;
 let moved = false;
+let downAt = null; // where the one finger (or the mouse button) went down
 let lastTap = { time: 0, x: 0, y: 0 };
+let lastGeometry = null; // the stage and picture sizes refit() last saw
+// A finger drifts while it taps: a touch counts as a tap until it has moved this far from where it went down, and the
+// second tap of a double tap may land this far from the first (CSS px; Android uses 8 dp and 100 dp).
+const TAP_SLOP = 10;
+const DOUBLE_TAP_SLOP = 50;
 
 function geometry() {
   const box = stage.getBoundingClientRect();
@@ -624,7 +630,9 @@ function unzoom() {
 
 function refit() {
   const { size, content } = geometry();
-  applyView(clampView(view, size, content));
+  const zoomed = lastGeometry && view.scale > 1.001 && video.videoWidth;
+  applyView(zoomed ? keepCentre(view, lastGeometry.size, lastGeometry.content, size, content) : clampView(view, size, content));
+  lastGeometry = { size, content };
 }
 
 // Zoom to 1:1 around the middle of what is on screen now; pressed again, back to fit.
@@ -654,7 +662,10 @@ stage.addEventListener('pointerdown', (event) => {
     // the pointer is already gone (or not a real one): carry on without capture
   }
   pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
-  if (pointers.size === 1) moved = false;
+  if (pointers.size === 1) {
+    moved = false;
+    downAt = { x: event.clientX, y: event.clientY };
+  }
   if (pointers.size >= 2) pinch = pinchState(); // always from the two pointers pinchState() measures
 });
 
@@ -674,14 +685,14 @@ stage.addEventListener('pointermove', (event) => {
     moved = true;
     applyView(next);
   } else if (pointers.size === 1) {
-    if (Math.abs(dx) + Math.abs(dy) > 2) moved = true;
+    if (!moved && downAt && Math.hypot(event.clientX - downAt.x, event.clientY - downAt.y) > TAP_SLOP) moved = true;
     if (view.scale > 1) applyView(panBy(view, dx, dy, size, content));
   }
 });
 
 function onTap(event) {
   const now = performance.now();
-  const isDouble = now - lastTap.time < 300 && Math.hypot(event.clientX - lastTap.x, event.clientY - lastTap.y) < 25;
+  const isDouble = now - lastTap.time < 300 && Math.hypot(event.clientX - lastTap.x, event.clientY - lastTap.y) < DOUBLE_TAP_SLOP;
   if (!isDouble) {
     lastTap = { time: now, x: event.clientX, y: event.clientY };
     return;

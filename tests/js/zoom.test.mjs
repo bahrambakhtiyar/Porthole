@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { MAX_ZOOM, KEY_ZOOM, contentRect, clampView, zoomAt, panBy, actualSizeScale, viewForKey } from '../../web/zoom.js';
+import { MAX_ZOOM, KEY_ZOOM, contentRect, clampView, zoomAt, panBy, keepCentre, actualSizeScale, viewForKey } from '../../web/zoom.js';
 
 const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 0.01, `${msg}: ${a} != ${b}`);
 const stage = { w: 1000, h: 500 };
@@ -112,4 +112,37 @@ test('at fit the arrow keys are left alone, and so is every other key', () => {
   for (const key of ['Tab', 'Enter', ' ', 'a', 'Escape', 'Home', 'PageDown']) {
     assert.equal(viewForKey(key, { scale: 2, x: -500, y: -250 }, stage, content), null, key);
   }
+});
+
+// The part of the picture (0 to 1 across and down) that a view shows on the stage.
+function shown(view, stageSize, rect) {
+  const at = (px, py) => [((px - view.x) / view.scale - rect.x) / rect.w, ((py - view.y) / view.scale - rect.y) / rect.h];
+  const [x0, y0] = at(0, 0);
+  const [x1, y1] = at(stageSize.w, stageSize.h);
+  return { x0, y0, x1, y1 };
+}
+
+test('turning a phone round keeps the middle of a zoomed view in the middle', () => {
+  const portrait = { w: 390, h: 844 };
+  const landscape = { w: 844, h: 390 };
+  const before = contentRect(portrait.w, portrait.h, 1280, 720);
+  const after = contentRect(landscape.w, landscape.h, 1280, 720);
+  // Zoomed in the middle with + four times, no panning.
+  let view = clampView({ scale: 1, x: 0, y: 0 }, portrait, before);
+  for (let i = 0; i < 4; i += 1) view = viewForKey('+', view, portrait, before);
+  const middle = keepCentre(view, portrait, before, landscape, after);
+  const seen = shown(middle, landscape, after);
+  near((seen.x0 + seen.x1) / 2, 0.5, 'middle across');
+  near((seen.y0 + seen.y1) / 2, 0.5, 'middle down');
+  assert.equal(middle.scale, view.scale);
+  // Zoomed at the right-hand edge: still at the right-hand edge.
+  const right = clampView({ scale: 2.5, x: -1e6, y: view.y }, portrait, before);
+  near(shown(right, portrait, before).x1, 1, 'right edge before');
+  near(shown(keepCentre(right, portrait, before, landscape, after), landscape, after).x1, 1, 'right edge after');
+});
+
+test('keepCentre with nothing to measure only keeps the view inside the picture', () => {
+  const view = { scale: 2, x: -50, y: -40 };
+  const empty = { x: 0, y: 0, w: 0, h: 0 };
+  assert.deepEqual(keepCentre(view, { w: 0, h: 0 }, empty, stage, content), clampView(view, stage, content));
 });
