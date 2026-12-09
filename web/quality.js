@@ -28,7 +28,9 @@ export function decide(tuner, sample, mode = 'auto') {
   if (mode === 'saver') return { level: last, bad: 0, good: 0, cooldown: 0 };
   if (tuner.cooldown > 0) return { ...tuner, bad: 0, good: 0, cooldown: tuner.cooldown - 1 };
   const isBad = isWeak(sample, tuner.level);
-  const isGood = !isBad && sample.loss < 0.01 && sample.rtt < 0.15;
+  // Loss is counted before NACK repairs it, and at the lower levels one lost packet in a receiver report reads about
+  // 1%. WebRTC's own controller keeps raising the rate below 2% loss, so a sample under that counts as clean.
+  const isGood = !isBad && sample.loss < 0.02 && sample.rtt < 0.15;
   const bad = isBad ? tuner.bad + 1 : 0;
   const good = isGood ? tuner.good + 1 : 0;
   if (bad >= BAD_TO_STEP_DOWN && tuner.level < last) {
