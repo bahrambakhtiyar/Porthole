@@ -139,10 +139,17 @@ test('viewer rows use short states', () => {
   assert.deepEqual(rowState({ state: 'pending' }, sharing), { text: 'Wants to watch', cls: 'pending' });
 });
 
+test("the row's Weak signal comes from the held state, not from one sample", () => {
+  // One lost packet or one keyframe burst no longer flips the row; it follows the 2-on / 3-off hold-off.
+  const blip = { loss: 0.2, rtt: 0.4 };
+  assert.deepEqual(rowState({ state: 'watching', sample: blip, weak: { shown: false, run: 1 } }, true), { text: 'Watching', cls: 'watching' });
+  assert.deepEqual(rowState({ state: 'watching', sample: null, weak: { shown: true, run: 0 } }, true), { text: 'Weak signal', cls: 'weak' });
+});
+
 test('a weak connection shows as Weak signal, and nothing but Waiting while not sharing', () => {
-  const weak = { loss: 0.2, rtt: 0.4 };
-  assert.deepEqual(rowState({ state: 'watching', sample: weak }, true), { text: 'Weak signal', cls: 'weak' });
-  assert.deepEqual(rowState({ state: 'watching', sample: weak }, false), { text: 'Waiting', cls: 'waiting' });
+  const weak = { shown: true, run: 0 };
+  assert.deepEqual(rowState({ state: 'watching', weak }, true), { text: 'Weak signal', cls: 'weak' });
+  assert.deepEqual(rowState({ state: 'watching', weak }, false), { text: 'Waiting', cls: 'waiting' });
   assert.deepEqual(rowState({ state: 'failed' }, false), { text: 'Waiting', cls: 'waiting' });
   assert.deepEqual(rowState({ state: 'pending' }, false), { text: 'Wants to watch', cls: 'pending' });
 });
@@ -453,7 +460,7 @@ test('a button that hides passes the focus to the one that takes its place', () 
 test('a focused row reads the device, its code and its state, and nothing that changes every 2 s', () => {
   const watching = { id: 'a', device: 'Linux PC', number: 2, code: 717, state: 'watching', sample: { width: 1280, height: 720, fps: 30, bitrate: 207000, loss: 0, rtt: 0 } };
   assert.equal(rowLabel(watching, true), 'Linux PC 2, code 717, Watching');
-  assert.equal(rowLabel({ ...watching, sample: { ...watching.sample, loss: 0.2 } }, true), 'Linux PC 2, code 717, Weak signal');
+  assert.equal(rowLabel({ ...watching, weak: { shown: true, run: 0 } }, true), 'Linux PC 2, code 717, Weak signal');
   assert.equal(rowLabel({ ...watching, state: 'pending', number: 1 }, true), 'Linux PC, code 717, Wants to watch');
   assert.equal(rowLabel({ ...watching, code: null }, false), 'Linux PC 2, Waiting');
   assert.doesNotMatch(rowLabel(watching, true), /fps|kbps|Mbps|Remove/);

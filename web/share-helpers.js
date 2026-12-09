@@ -1,7 +1,7 @@
 // Sharer page helpers for the status line, the viewer list, refusals and the waiting notification,
 // kept free of the DOM so they can be unit-tested.
 
-import { isWeak, describe } from './quality.js';
+import { describe } from './quality.js';
 
 // The lowest number no current viewer with the same device label has. A row keeps its number.
 export function nextNumber(viewers, device) {
@@ -90,7 +90,7 @@ const ROW_STATES = {
 export function rowState(viewer, sharing) {
   let state = viewer.state in ROW_STATES ? viewer.state : 'waiting';
   if (!sharing && state !== 'pending') state = 'waiting';
-  if (state === 'watching' && viewer.sample && isWeak(viewer.sample)) return { text: 'Weak signal', cls: 'weak' };
+  if (state === 'watching' && viewer.weak && viewer.weak.shown) return { text: 'Weak signal', cls: 'weak' };
   return { text: ROW_STATES[state], cls: state };
 }
 

@@ -75,3 +75,4 @@ The Windows installer and the Mac disk image are parked on the `archive/windows-
 
 - [ ] **Phone hotspot:** connect the PC and another phone to one phone's hotspot and watch.
 - [ ] **Guest or office Wi-Fi** that keeps devices apart: the phone can't open the page. The README's troubleshooting should lead you to the hotspot, and the hotspot should work.
+- [ ] **No false Weak signal after connecting:** on home Wi-Fi, let a phone watch a screen with a video playing, once with Smooth motion off and once with it on. For the first minute after Allow the phone's row says Watching, not Weak signal, and its tooltip climbs to full resolution. Then walk far from the router (or throttle the Wi-Fi): Weak signal still shows within about 10 s.
