@@ -56,6 +56,22 @@ test('five good samples step up one level', () => {
   assert.equal(run(low, times(good, 5)).level, 1);
 });
 
+test('loss under 2% (one lost packet in a report at the lower levels) still counts as clean', () => {
+  const low = { ...newTuner(), level: 3 };
+  const oneLost = { loss: 0.012, rtt: 0.01, available: 6e6, limited: 'none' };
+  assert.equal(run(low, times(oneLost, 5)).level, 2);
+});
+
+test('loss between 2% and 5% neither steps up nor down', () => {
+  const low = { ...newTuner(), level: 3 };
+  const some = { loss: 0.03, rtt: 0.01, available: 6e6, limited: 'none' };
+  const after = run(low, times(some, 8));
+  assert.equal(after.level, 3);
+  assert.equal(after.bad, 0);
+  assert.equal(after.good, 0);
+  assert.equal(run({ ...newTuner(), level: 1 }, times(some, 8)).level, 1);
+});
+
 test('levels stay within bounds', () => {
   assert.equal(run(newTuner(), times(bad, 40)).level, 3);
   assert.equal(run(newTuner(), times(good, 40)).level, 0);
