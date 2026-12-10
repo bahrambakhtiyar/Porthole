@@ -1107,9 +1107,12 @@ async function main() {
       window.RTCPeerConnection.prototype = Real.prototype;
       return true;
     })()`);
+    const audioTracks = `document.getElementById('video').srcObject.getAudioTracks()`;
     for (const page of [viewer1, viewer2]) {
-      // No sound yet, though the connection has an audio track: no Sound button.
+      // No sound yet, though the connection has an audio track (muted: nothing has come on it): no Sound button.
       check(await page.eval(`document.getElementById('unmute').hidden`), `${page.name} shows Sound with no sound shared`);
+      const silent = await page.eval(`${audioTracks}.map((t) => t.muted)`);
+      check(silent.length === 1 && silent[0], `${page.name}'s audio tracks with no sound shared, muted or not: ${JSON.stringify(silent)}`);
       await page.eval(`(() => {
         window.screensShown = [];
         const overlay = document.getElementById('overlay');
@@ -1118,14 +1121,17 @@ async function main() {
         return true;
       })()`);
     }
-    for (const sound of [true, false, true]) {
+    for (const [step, sound] of [true, false, true].entries()) {
       await sharer.eval(`(window.testSound = ${sound}, true)`);
       await sharer.click('change');
       for (const page of [viewer1, viewer2]) {
         await page.waitFor(`document.getElementById('unmute').hidden === ${!sound}`, `Sound to ${sound ? 'show' : 'hide'} after Change`, 5000);
       }
-      // The tone arrives on the connection the viewer already had: its audio track, silent until now, unmutes.
-      if (sound) await viewer1.waitFor(`document.getElementById('video').srcObject.getAudioTracks().some((t) => !t.muted)`, 'the tone to arrive', 5000);
+      // At the first Change to sound the tone arrives on the connection each viewer already had: its muted audio track
+      // unmutes. Only the first tells: Chrome doesn't mute the track again when the sound goes.
+      if (step === 0) {
+        for (const page of [viewer1, viewer2]) await page.waitFor(`${audioTracks}.some((t) => !t.muted)`, 'the tone to arrive', 5000);
+      }
       await sleep(500); // a connection made again would show by now
       check((await sharer.eval(`window.peersMade`)) === 0, `a Change ${sound ? 'to' : 'from'} sound made ${await sharer.eval('window.peersMade')} new connections`);
       for (const page of [viewer1, viewer2]) {
