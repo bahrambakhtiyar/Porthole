@@ -714,7 +714,8 @@ class ServerTest(unittest.TestCase):
 
     def test_status_api(self):
         self.start()
-        self.open_events("sharer")
+        sharer = self.open_events("sharer")  # kept open: a dropped response closes its stream, and the sharer leaves
+        self.read_event(sharer)
         body = json.dumps({"sharing": True})
         self.assertEqual(self.request("POST", "/api/status", body=body)[0].status, 403)
         self.assertEqual(self.request("POST", "/api/status", body=body, headers={"Origin": "http://evil.example"})[0].status, 403)
@@ -1455,7 +1456,8 @@ class ServerTest(unittest.TestCase):
         self.start()
         viewer = self.open_events("viewer")
         vid = self.read_event(viewer)["id"]
-        self.open_events("sharer")
+        sharer = self.open_events("sharer")  # kept open, as above
+        self.read_event(sharer)
         resp, _ = self.signal(vid, {"to": "sharer", "type": []})
         self.assertEqual(resp.status, 400)
 
@@ -1540,7 +1542,7 @@ class ServerTest(unittest.TestCase):
         self.start()
         sharer = self.open_events("sharer")
         self.read_event(sharer)
-        self.open_events("viewer", client="Tok_en-12345")
+        _viewer = self.open_events("viewer", client="Tok_en-12345")  # kept open, as above
         self.assertEqual(self.read_event(sharer)["client"], "Tok_en-12345")
 
     def test_events_client_token_ending_in_a_newline_counts_as_none(self):
@@ -1549,7 +1551,7 @@ class ServerTest(unittest.TestCase):
         self.start()
         sharer = self.open_events("sharer")
         sharer_id = self.read_event(sharer)["id"]
-        self.open_events("viewer", client="abcdefgh%0A")
+        _viewer = self.open_events("viewer", client="abcdefgh%0A")  # kept open, as above
         joined = self.read_event(sharer)
         self.assertEqual(joined["client"], "")
         # The page then knows it by its id, which Porthole keeps.
