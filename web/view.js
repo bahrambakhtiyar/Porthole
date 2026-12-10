@@ -1,6 +1,6 @@
 import { Signal, createPeer, retrier, retryOnce } from '/static/signal.js';
 import { receiverSample, isWeak, weakBadge } from '/static/quality.js';
-import { contentRect, clampView, zoomAt, panBy, keepCentre, actualSizeScale, viewForKey } from '/static/zoom.js';
+import { contentRect, clampView, zoomAt, panBy, keepPlace, pictureSpot, actualSizeScale, viewForKey } from '/static/zoom.js';
 import { keepViewerId, keptViewerId, pictureName, spokenState, wasRestarted } from '/static/view-helpers.js';
 
 const $ = (id) => document.getElementById(id);
@@ -569,6 +569,7 @@ let moved = false;
 let downAt = null; // where the one finger (or the mouse button) went down
 let lastTap = { time: 0, x: 0, y: 0 };
 let lastGeometry = null; // the stage and picture sizes refit() last saw
+let focus = null; // the spot of the picture last zoomed into (fractions), for keepPlace
 // A finger drifts while it taps: a touch counts as a tap until it has moved this far from where it went down, and the
 // second tap of a double tap may land this far from the first (CSS px; Android uses 8 dp and 100 dp).
 const TAP_SLOP = 10;
@@ -629,9 +630,12 @@ function unzoom() {
 }
 
 function refit() {
+  // No picture yet (a rebuilt connection, between closeLink() and its first frame): nothing to fit. Keeping the last
+  // real geometry lets the next frame keep a zoomed view's place, even if the phone turned meanwhile.
+  if (!video.videoWidth || !video.videoHeight) return;
   const { size, content } = geometry();
-  const zoomed = lastGeometry && view.scale > 1.001 && video.videoWidth;
-  applyView(zoomed ? keepCentre(view, lastGeometry.size, lastGeometry.content, size, content) : clampView(view, size, content));
+  const zoomed = lastGeometry && view.scale > 1.001;
+  applyView(zoomed ? keepPlace(view, lastGeometry.size, lastGeometry.content, size, content, focus) : clampView(view, size, content));
   lastGeometry = { size, content };
 }
 
@@ -642,6 +646,7 @@ function toggleActualSize() {
     return;
   }
   const { size, content } = geometry();
+  focus = pictureSpot(view, size.w / 2, size.h / 2, content);
   applyView(zoomAt(view, actualScale() / view.scale, size.w / 2, size.h / 2, size, content));
 }
 
@@ -679,6 +684,7 @@ stage.addEventListener('pointermove', (event) => {
   point.y = event.clientY;
   if (pointers.size >= 2 && pinch) {
     const now = pinchState();
+    focus = pictureSpot(view, now.cx - box.left, now.cy - box.top, content);
     let next = zoomAt(view, now.dist / pinch.dist, now.cx - box.left, now.cy - box.top, size, content);
     next = panBy(next, now.cx - pinch.cx, now.cy - pinch.cy, size, content);
     pinch = now;
@@ -700,7 +706,10 @@ function onTap(event) {
   lastTap = { time: 0, x: 0, y: 0 };
   const { box, size, content } = geometry();
   if (view.scale > 1.001) applyView(clampView({ scale: 1, x: 0, y: 0 }, size, content));
-  else applyView(zoomAt(view, 2.5, event.clientX - box.left, event.clientY - box.top, size, content));
+  else {
+    focus = pictureSpot(view, event.clientX - box.left, event.clientY - box.top, content);
+    applyView(zoomAt(view, 2.5, event.clientX - box.left, event.clientY - box.top, size, content));
+  }
 }
 
 function endPointer(event) {
@@ -718,6 +727,7 @@ stage.addEventListener(
     if (ignored(event)) return;
     event.preventDefault();
     const { box, size, content } = geometry();
+    focus = pictureSpot(view, event.clientX - box.left, event.clientY - box.top, content);
     applyView(zoomAt(view, Math.exp(-event.deltaY * 0.0015), event.clientX - box.left, event.clientY - box.top, size, content));
   },
   { passive: false },
@@ -734,6 +744,7 @@ document.addEventListener('keydown', (event) => {
   const next = viewForKey(event.key, view, size, content);
   if (!next) return;
   event.preventDefault();
+  if (next.scale !== view.scale) focus = pictureSpot(view, size.w / 2, size.h / 2, content); // + and - zoom around the middle
   applyView(next);
 });
 
