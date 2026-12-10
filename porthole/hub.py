@@ -18,7 +18,8 @@ from dataclasses import dataclass, field
 SHARER = "sharer"  # the address viewers send to, and the "from" on the sharer's messages
 
 # "paused" and "resumed": the viewer page shows a small "Paused" note over the picture (the card says it only in its middle).
-_FROM_SHARER = {"offer", "candidate", "stopped", "waiting", "denied", "removed", "paused", "resumed"}
+# "sound": whether the connection carries sound, so the viewer page shows Sound (every connection has an audio track).
+_FROM_SHARER = {"offer", "candidate", "stopped", "waiting", "denied", "removed", "paused", "resumed", "sound"}
 _FROM_VIEWER = {"answer", "candidate", "ready", "quality"}
 _WAITING_REASONS = {"approval", "screen"}
 _QUALITY_MODES = {"auto", "high", "saver"}
@@ -419,6 +420,10 @@ class Hub:
                 if not isinstance(msg.get("reason"), str) or msg["reason"] not in _WAITING_REASONS:
                     raise HubError(400, "unknown reason")
                 out["reason"] = msg["reason"]
+            elif kind == "sound":
+                if not isinstance(msg.get("on"), bool):
+                    raise HubError(400, "on must be true or false")
+                out["on"] = msg["on"]
             elif kind == "quality":
                 if not isinstance(msg.get("mode"), str) or msg["mode"] not in _QUALITY_MODES:
                     raise HubError(400, "unknown quality mode")

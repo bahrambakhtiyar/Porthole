@@ -281,6 +281,43 @@ class HubTest(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 403)
         self.assertEqual(self.drain(v), [])
 
+    def test_sound_relayed_with_a_boolean_only(self):
+        # Every connection has an audio track, with sound or without, so the sharer page tells the viewer which.
+        s, v = self.sharer(), self.viewer()
+        self.drain(v)
+        self.hub.send(s.id, {"to": v.id, "type": "sound", "on": True})
+        self.hub.send(s.id, {"to": v.id, "type": "sound", "on": False, "extra": "<b>dropped</b>"})
+        self.assertEqual(
+            self.drain(v), [{"type": "sound", "on": True, "from": "sharer"}, {"type": "sound", "on": False, "from": "sharer"}]
+        )
+        for on in (1, 0, "true", None, [], {}):
+            with self.subTest(on=on), self.assertRaises(HubError) as ctx:
+                self.hub.send(s.id, {"to": v.id, "type": "sound", "on": on})
+            self.assertEqual(ctx.exception.status, 400)
+        with self.assertRaises(HubError) as ctx:
+            self.hub.send(s.id, {"to": v.id, "type": "sound"})
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(self.drain(v), [])
+
+    def test_only_the_sharer_page_says_whether_there_is_sound(self):
+        s, v = self.sharer(), self.viewer()
+        self.drain(s)
+        with self.assertRaises(HubError) as ctx:
+            self.hub.send(v.id, {"to": "sharer", "type": "sound", "on": True})
+        self.assertEqual(ctx.exception.status, 403)
+        self.assertEqual(self.drain(s), [])
+        other = self.viewer(client_ip="192.168.0.51")
+        self.drain(v)
+        with self.assertRaises(HubError) as ctx:
+            self.hub.send(other.id, {"to": v.id, "type": "sound", "on": True})
+        self.assertEqual(ctx.exception.status, 403)
+        self.sharer()  # a replaced sharer page can't send it either
+        self.drain(v)
+        with self.assertRaises(HubError) as ctx:
+            self.hub.send(s.id, {"to": v.id, "type": "sound", "on": True})
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertEqual(self.drain(v), [])
+
     def test_quality_mode_relayed_and_checked(self):
         s, v = self.sharer(), self.viewer()
         self.drain(s)

@@ -17,7 +17,8 @@
 //       recording started while paused and stopped
 //       before Resume says "Nothing was recorded." and leaves no file; Resume brings the picture back; Record, Pause,
 //       Change and Stop recording before Resume shows the part before Change as saved and leaves only that file;
-//       a Change whose pick can't be captured says why and leaves the share running,
+//       a Change whose pick can't be captured says why and leaves the share running; Change between a pick with sound
+//       and one without keeps every connection (no Connecting) and the viewers' Sound button follows,
 //   (e) too many new connections from one device get a clear refusal,
 //   (e2) a second page, in another browser (its own saved settings), waits, says whether the other page shares (in
 //       its status line too, with no Watching list), asks before its Quit cuts the share, and takes over with "Use
@@ -29,7 +30,8 @@
 //       found Porthole gone, once the new run answers),
 //   (h) a device that reconnects while its old connection is still open (a locked phone, a Wi-Fi drop) keeps its one
 //       row, with its code, and isn't announced again; a reload names the connection before and takes its row back,
-//       which Porthole keeps a moment after its stream closes; a denied row stays denied.
+//       which Porthole keeps a moment after its stream closes; a denied row stays denied. The share has sound here:
+//       the phone shows Sound once let in, and again after its reload.
 // Start sharing with Ask on asks for notifications once, and never again after a refusal. The link comes back by
 // itself after "no network". Along the way it checks accessibility: names in Chrome's accessibility tree (also of a focused
 // viewer row, which must not read its live numbers), where keyboard focus lands after Start sharing,
@@ -1092,6 +1094,55 @@ async function main() {
     await expectFrames(viewer2);
     await waitForCorner(viewer2, (blue) => blue > 42, 'the test picture, still shared after a Change that failed');
     log(`  a Change that fails says "${changeFailed}", and the share goes on`);
+    // Change between a pick with sound and one without keeps every connection: the sharer makes no new one, the viewers
+    // never show a screen over the picture (Connecting), and their Sound button follows. In test mode the page's
+    // `testSound` gives the next picture a tone.
+    await sharer.eval(`(() => {
+      const Real = window.RTCPeerConnection;
+      window.RealPeerConnection = Real;
+      window.peersMade = 0;
+      window.RTCPeerConnection = function (...args) {
+        window.peersMade += 1;
+        return new Real(...args);
+      };
+      window.RTCPeerConnection.prototype = Real.prototype;
+      return true;
+    })()`);
+    const audioTracks = `document.getElementById('video').srcObject.getAudioTracks()`;
+    for (const page of [viewer1, viewer2]) {
+      // No sound yet, though the connection has an audio track (muted: nothing has come on it): no Sound button.
+      check(await page.eval(`document.getElementById('unmute').hidden`), `${page.name} shows Sound with no sound shared`);
+      const silent = await page.eval(`${audioTracks}.map((t) => t.muted)`);
+      check(silent.length === 1 && silent[0], `${page.name}'s audio tracks with no sound shared, muted or not: ${JSON.stringify(silent)}`);
+      await page.eval(`(() => {
+        window.screensShown = [];
+        const overlay = document.getElementById('overlay');
+        new MutationObserver(() => overlay.hidden || window.screensShown.push(document.getElementById('status').textContent))
+          .observe(overlay, { attributes: true, childList: true, subtree: true, characterData: true });
+        return true;
+      })()`);
+    }
+    for (const [step, sound] of [true, false, true].entries()) {
+      await sharer.eval(`(window.testSound = ${sound}, true)`);
+      await sharer.click('change');
+      for (const page of [viewer1, viewer2]) {
+        await page.waitFor(`document.getElementById('unmute').hidden === ${!sound}`, `Sound to ${sound ? 'show' : 'hide'} after Change`, 5000);
+      }
+      // At the first Change to sound the tone arrives on the connection each viewer already had: its muted audio track
+      // unmutes. Only the first tells: Chrome doesn't mute the track again when the sound goes.
+      if (step === 0) {
+        for (const page of [viewer1, viewer2]) await page.waitFor(`${audioTracks}.some((t) => !t.muted)`, 'the tone to arrive', 5000);
+      }
+      await sleep(500); // a connection made again would show by now
+      check((await sharer.eval(`window.peersMade`)) === 0, `a Change ${sound ? 'to' : 'from'} sound made ${await sharer.eval('window.peersMade')} new connections`);
+      for (const page of [viewer1, viewer2]) {
+        const shown = await page.eval(`window.screensShown`);
+        check(!shown.length, `${page.name} showed ${JSON.stringify(shown)} after a Change ${sound ? 'to' : 'from'} sound`);
+      }
+    }
+    await sharer.eval(`(window.RTCPeerConnection = window.RealPeerConnection, true)`);
+    await expectFrames(viewer2);
+    log('  Change to a pick with sound, without, and with again keeps every connection; Sound shows and hides with it');
 
     // (e) Joining again and again from one device is refused, honestly, after 6 new connections in a
     // minute. Viewers 1 to 4 and viewer 2's reload were five, so the second bare try should be
@@ -1381,6 +1432,7 @@ async function main() {
       });
       const host = await openPage(cdp, 'reconnect sharer', `${backBase}/share?test=1`, { beforeLoad: recordSaid });
       await host.waitFor(`!document.getElementById('start').disabled && document.getElementById('busy').hidden`, 'the page to connect');
+      await host.eval(`(window.testSound = true, true)`); // a share with sound, which a device that joins hears of
       await host.click('start');
       await host.waitFor(`document.getElementById('state').textContent === 'Sharing'`, 'sharing to start');
       check(await host.eval(`document.getElementById('ask').checked`), 'Ask is off on a new page');
@@ -1418,6 +1470,11 @@ async function main() {
       log(`  the phone came back to its own row (code ${firstHello.code}), announced once; the connection before was closed`);
       await host.click(`allow-${firstHello.code}`);
       await expectFrames(phone);
+      // Its connection has an audio track with sound or without: the phone shows Sound because the sharer page says,
+      // right after the offer, that there is sound.
+      const soundShown = `!document.getElementById('unmute').hidden`;
+      await phone.waitFor(soundShown, 'Sound on a device let in to a share with sound', 5000);
+      log('  let in to a share with sound, the phone shows Sound');
       // A reload names this tab's connection before (kept in sessionStorage). Its old stream closes cleanly, and
       // Porthole keeps the row of a closed connection a moment (2 s), so the reloaded page takes it back: the same
       // row and code, let in without waiting again, and not announced. The new stream is held 1.1 s, as on a phone
@@ -1442,6 +1499,7 @@ async function main() {
       check(new URL(reloadUrl || 'http://x/').searchParams.get('prev') === keptId, `the reloaded page asked for ${reloadUrl}`);
       await expectFrames(phone);
       check(await phone.eval(`document.getElementById('code').hidden`), 'the phone had to wait again after its reload');
+      await phone.waitFor(soundShown, 'Sound after the reload', 5000);
       await host.waitFor(`document.querySelectorAll('#viewers > li').length === 1 && ${waitingRows} === 0`, 'one row for the phone after its reload', 5000);
       check(await host.eval(`Boolean(document.getElementById('viewer-${firstHello.code}'))`), `the reloaded phone lost its row with code ${firstHello.code}`);
       await sleep(2500); // past the wait for a reload: no second row, and the row stays
