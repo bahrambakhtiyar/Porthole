@@ -1651,6 +1651,13 @@ class BindTest(unittest.TestCase):
 
 
 class HelpersTest(unittest.TestCase):
+    def setUp(self):
+        keys = tempfile.TemporaryDirectory()  # the ping key these starts use: never the user's real one
+        self.addCleanup(keys.cleanup)
+        patcher = mock.patch.object(webserver, "ping_key_folder", lambda: Path(keys.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_is_loopback(self):
         self.assertTrue(is_loopback("127.0.0.1"))
         self.assertTrue(is_loopback("::1"))

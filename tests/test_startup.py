@@ -25,6 +25,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 from porthole import app, sandbox, webserver
 from porthole.hub import Hub
@@ -443,13 +444,6 @@ class DefaultPortTakeoverTest(FakeBinderMixin, unittest.TestCase):
         self.assertIn("Already running: http://127.0.0.1:8765/share", self.output)
         self.assertNotIn("Opened", self.output)
 
-    def test_an_older_copy_that_doesnt_say_its_folder_counts_as_the_same(self):
-        self.busy = {8765}
-        self.portholes = {8765: {"app": "porthole"}}
-        self.assertEqual(self.start(), 0)
-        self.assertEqual(self.quits, [])
-        self.assertIn("Already running.", self.output)
-
     def test_another_copy_is_stopped_and_this_one_takes_its_port(self):
         self.busy = {8765}
         self.portholes = {8765: {"app": "porthole", "folder": OTHER}}
@@ -723,15 +717,24 @@ class AcceptStopTest(FakeBinderMixin, unittest.TestCase):
 
 
 class PingHandler(BaseHTTPRequestHandler):
-    """A stand-in Porthole: answers /api/ping for `folder` and /api/quit with `quit_status`."""
+    """A stand-in Porthole: answers /api/ping for `folder` (None: names none), with a proof made with `key` (None:
+    without one), and /api/quit with `quit_status`."""
 
     def log_message(self, *args):
         pass
 
     def do_GET(self):
-        if self.path != "/api/ping":
+        url = urlsplit(self.path)
+        if url.path != "/api/ping":
             return self.send_error(404)
-        body = json.dumps({"app": "porthole", "folder": self.server.folder}).encode()
+        answer = {"app": "porthole"}
+        if self.server.folder is not None:
+            answer["folder"] = self.server.folder
+        challenge = parse_qs(url.query).get("challenge", [""])[0]
+        if self.server.key is not None and challenge:
+            port = self.server.server_address[1]
+            answer["proof"] = webserver.ping_proof(self.server.key, challenge, port, self.server.folder or "")
+        body = json.dumps(answer).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -748,13 +751,57 @@ class PingHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
+class RelayHandler(BaseHTTPRequestHandler):
+    """A program that passes each ping on to the real Porthole on `relay_to` and gives its answer as its own."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with direct.open(f"http://127.0.0.1:{self.server.relay_to}{self.path}", timeout=5) as resp:
+            body = resp.read()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+THIS_USER = object()  # a stand-in proves itself with this user's ping key, as another copy of Porthole does
+OTHER_KEY = b"0f" * 32  # made up: the key of another user on this PC
+
+
 class RealSocketsTest(StartupMixin, unittest.TestCase):
     def setUp(self):
         self.tried = []
-        for name, value in (("SPARE_PORTS", ()), ("PING_SECONDS", 0.5), ("QUIT_WAIT_SECONDS", 0.5)):
-            patcher = mock.patch.object(app, name, value)
+        keys = tempfile.TemporaryDirectory()  # the ping key every Porthole here uses: never the user's real one
+        self.addCleanup(keys.cleanup)
+        for target, name, value in (
+            (app, "SPARE_PORTS", ()),
+            (app, "PING_SECONDS", 0.5),
+            (app, "QUIT_WAIT_SECONDS", 0.5),
+            (webserver, "ping_key_folder", lambda: Path(keys.name)),
+        ):
+            patcher = mock.patch.object(target, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def loopback_only(self):
+        """Connections go only to the servers these tests start on 127.0.0.1; any other is refused and fails the test."""
+        strays = []
+        real = socket.create_connection
+
+        def connect(address, *args, **kwargs):
+            if address[0] != "127.0.0.1":
+                strays.append(address)
+                raise OSError("only 127.0.0.1 in this test")
+            return real(address, *args, **kwargs)
+
+        patcher = mock.patch.object(socket, "create_connection", connect)
+        patcher.start()
+        self.addCleanup(lambda: self.assertEqual(strays, []))
+        self.addCleanup(patcher.stop)
 
     def real_binder(self, during=None):
         def bind(hub, port, *a, **k):
@@ -782,11 +829,12 @@ class RealSocketsTest(StartupMixin, unittest.TestCase):
         server = webserver.make_server(Hub(), 0, WEB, [], **kwargs)
         return server, server.server_address[1], self.serve(server)
 
-    def stand_in(self, quit_status):
+    def stand_in(self, quit_status, folder=OTHER, key=THIS_USER):
         # All addresses, as the real server binds: on a Mac a bind to all addresses would succeed next to one on
         # 127.0.0.1 alone, and the port wouldn't count as busy.
         server = webserver.LanServer(("0.0.0.0", 0), PingHandler)
-        server.folder, server.quit_status, server.quit_requests = OTHER, quit_status, []
+        server.folder, server.quit_status, server.quit_requests = folder, quit_status, []
+        server.key = webserver.ping_key() if key is THIS_USER else key
         server.release = threading.Event()
         self.addCleanup(server.release.set)
         self.serve(server)
@@ -970,6 +1018,116 @@ class RealSocketsTest(StartupMixin, unittest.TestCase):
             self.assertEqual(self.run_main("--port", str(port), binder=self.real_binder()), 1)
         self.assertEqual(self.tried, [port])
         self.assertIn(f"Port {port} is already in use. Try: ", self.output)
+
+    # --- a program that answers as Porthole but can't prove it is this user's Porthole ---
+
+    def test_an_answer_without_the_proof_is_neither_opened_nor_stopped(self):
+        # Another user on this PC (or a sandboxed app) holding the default port: its page must never open as the
+        # sharer page, and it isn't asked to quit either. This one moves, as for any program that isn't Porthole.
+        self.loopback_only()
+        this_copy = webserver.APP_FOLDER
+        for folder, key in ((None, None), (this_copy, None), (OTHER, None), (this_copy, OTHER_KEY), (OTHER, OTHER_KEY)):
+            with self.subTest(folder=folder, key=key):
+                stand_in, port = self.stand_in(204, folder=folder, key=key)
+                self.tried = []
+                with mock.patch.object(app, "DEFAULT_PORT", port):
+                    self.assertEqual(self.run_main(binder=self.real_binder()), 0)
+                self.assertEqual(stand_in.quit_requests, [])
+                self.assertEqual(self.tried, [port, 0])
+                self.assertNotIn("Already running", self.output)
+                self.assertIn(f"Port {port} is busy, so Porthole uses port", self.output)
+                [opened] = self.opened
+                self.assertNotEqual(opened, f"http://127.0.0.1:{port}/share")
+
+    def test_an_answer_on_a_spare_port_without_the_proof_isnt_opened(self):
+        # The default port is free and a program holds a spare port, answering as this very copy: this one starts.
+        self.loopback_only()
+        stand_in, spare = self.stand_in(204, folder=webserver.APP_FOLDER, key=None)
+        with socket.socket() as probe:  # a port nothing listens on
+            probe.bind(("127.0.0.1", 0))
+            free = probe.getsockname()[1]
+        with mock.patch.object(app, "DEFAULT_PORT", free), mock.patch.object(app, "SPARE_PORTS", (spare,)):
+            self.assertEqual(self.run_main(binder=self.real_binder()), 0)
+        self.assertEqual(self.tried, [free])
+        self.assertNotIn("Already running", self.output)
+        self.assertEqual(self.opened, [f"http://127.0.0.1:{free}/share"])
+        self.assertEqual(stand_in.quit_requests, [])
+
+    def test_an_explicit_port_held_without_the_proof_stays_an_error(self):
+        self.loopback_only()
+        stand_in, port = self.stand_in(204, folder=webserver.APP_FOLDER, key=None)
+        self.assertEqual(self.run_main("--port", str(port), binder=self.real_binder()), 1)
+        self.assertEqual(self.opened, [])
+        self.assertIn(f"Port {port} is already in use. Try: ", self.output)
+
+    def test_a_real_portholes_answer_passed_on_from_another_port_is_refused(self):
+        # The proof covers the port it answers on, so a program can't ask a running Porthole and pass its answer on.
+        self.loopback_only()
+        real, real_port, _ = self.other_porthole()
+        relay = webserver.LanServer(("127.0.0.1", 0), RelayHandler)
+        relay.relay_to = real_port
+        self.serve(relay)
+        relay_port = relay.server_address[1]
+        self.assertIsNotNone(self.ping(real_port))
+        self.assertIsNone(self.ping(relay_port))
+        challenge = "ab" * 16  # the real proof does come through, made for the real Porthole's port
+        direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with direct.open(f"http://127.0.0.1:{relay_port}/api/ping?challenge={challenge}", timeout=5) as resp:
+            passed_on = json.loads(resp.read())
+        key = webserver.ping_key()
+        self.assertEqual(passed_on["proof"], webserver.ping_proof(key, challenge, real_port, passed_on["folder"]))
+
+    def test_the_ping_proves_only_a_well_formed_challenge(self):
+        real, port, _ = self.other_porthole()
+        direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        for query in ("", "?challenge=", "?challenge=xyz", "?challenge=" + "AB" * 16, "?challenge=" + "ab" * 16 + "%0A"):
+            with self.subTest(query=query), direct.open(f"http://127.0.0.1:{port}/api/ping{query}", timeout=5) as resp:
+                self.assertNotIn("proof", json.loads(resp.read()))
+
+
+class PingKeyTest(unittest.TestCase):
+    """The key /api/ping's proof is made with: this user's own, made once, in a file only this user can read."""
+
+    def setUp(self):
+        keys = tempfile.TemporaryDirectory()
+        self.addCleanup(keys.cleanup)
+        self.folder = Path(keys.name) / "porthole"
+        for name, value in (("ping_key_folder", lambda: self.folder), ("PING_KEY_WAIT_SECONDS", 0.1)):
+            patcher = mock.patch.object(webserver, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_made_once_and_kept(self):
+        key = webserver.ping_key()
+        self.assertRegex(key, rb"\A[0-9a-f]{64}\Z")
+        self.assertEqual(webserver.ping_key(), key)
+        path = self.folder / webserver.PING_KEY_FILE
+        self.assertEqual(path.read_bytes(), key)
+        if os.name != "nt":
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    @unittest.skipIf(os.name == "nt", "POSIX file modes")
+    def test_a_key_others_can_read_is_no_secret(self):
+        webserver.ping_key()
+        (self.folder / webserver.PING_KEY_FILE).chmod(0o644)
+        self.assertIsNone(webserver.ping_key())
+
+    def test_a_damaged_key_file_is_no_key(self):
+        self.folder.mkdir()
+        (self.folder / webserver.PING_KEY_FILE).write_bytes(b"")
+        if os.name != "nt":
+            (self.folder / webserver.PING_KEY_FILE).chmod(0o600)
+        self.assertIsNone(webserver.ping_key())
+
+    def test_without_a_key_no_porthole_is_believed_and_nothing_is_asked(self):
+        self.folder.write_text("a file where the folder should be")
+
+        def no_connection():
+            raise AssertionError("asked a port without a key to check the answer with")
+
+        self.assertIsNone(webserver.ping_key())
+        with mock.patch.object(app, "_direct", no_connection):
+            self.assertIsNone(app._running_porthole(1))
 
 
 if __name__ == "__main__":

@@ -2,11 +2,14 @@
 the sharer's local-only actions (quit, recording)."""
 
 import errno
+import hashlib
+import hmac
 import html
 import ipaddress
 import json
 import os
 import re
+import secrets
 import selectors
 import socket
 import socketserver
@@ -19,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
-from . import paths, qr, sandbox
+from . import appwindow, paths, qr, sandbox
 from .discovery import Discovery
 from .hub import Hub, HubError, device_label
 from .recorder import Recorder, RecorderError, folder_problem, open_folder
@@ -68,6 +71,66 @@ def runs_from(folder: Path) -> str:
 
 
 APP_FOLDER = runs_from(paths.app_folder())  # reported by /api/ping
+
+# /api/ping's proof. Any program on this PC, another user's too, can listen on a port Porthole asks and answer as
+# Porthole, so a start of Porthole believes an answer only with a proof made with this user's key (see ping_proof).
+PING_KEY_FILE = "ping-key"  # in the user's own Porthole folder, readable by this user only
+PING_KEY_WAIT_SECONDS = 1.0  # how long a key file another start is writing just now gets to be complete
+_PING_KEY = re.compile(rb"[0-9a-f]{64}")
+_CHALLENGE = re.compile(r"[0-9a-f]{32}")  # fullmatch: `$` would let a final "\n" through
+
+
+def ping_key_folder() -> Path:
+    """The user's own Porthole folder: the one that holds the app window's browser profile."""
+    return Path(appwindow.profile_dir()).parent
+
+
+def _read_ping_key(path: Path) -> bytes | None:
+    try:
+        with open(path, "rb") as file:
+            if hasattr(os, "getuid"):
+                status = os.fstat(file.fileno())
+                if status.st_uid != os.getuid() or status.st_mode & 0o077:
+                    return None  # not this user's, or others may read it: no secret
+            key = file.read(65)
+    except OSError:
+        return None
+    return key if _PING_KEY.fullmatch(key) else None
+
+
+def ping_key() -> bytes | None:
+    """This user's key for /api/ping's proof, made once in a file only this user can read. None if it can't be read
+    or made: then no Porthole can prove itself, so none is opened or asked to quit on its word alone."""
+    try:
+        path = ping_key_folder() / PING_KEY_FILE
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except (OSError, RuntimeError, KeyError):  # RuntimeError, KeyError: no home folder to be found
+        return None
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        pass
+    except OSError:
+        return None
+    else:
+        try:
+            with os.fdopen(fd, "wb") as file:
+                file.write(secrets.token_hex(32).encode())
+        except OSError:
+            return None
+    deadline = time.monotonic() + PING_KEY_WAIT_SECONDS
+    while True:
+        key = _read_ping_key(path)
+        if key is not None or time.monotonic() >= deadline:
+            return key
+        time.sleep(0.05)  # another start may be writing it just now
+
+
+def ping_proof(key: bytes, challenge: str, port: int, folder: str) -> str:
+    """/api/ping's answer to the asker's fresh `challenge`: an HMAC with this user's key that also covers the port it
+    answers on, so a program on another port can't pass a real Porthole's answer on as its own, and the folder."""
+    message = json.dumps(["porthole-ping", challenge, port, folder]).encode()
+    return hmac.new(key, message, hashlib.sha256).hexdigest()
 
 _STATIC = {
     "share.js": "text/javascript; charset=utf-8",
@@ -611,7 +674,13 @@ def make_server(
             if path == "/api/ping":
                 if not self.local():
                     return self.send_json(403, {"error": "local only"})
-                return self.send_json(200, {"app": "porthole", "folder": APP_FOLDER})
+                folder = APP_FOLDER
+                answer = {"app": "porthole", "folder": folder}
+                challenge = query.get("challenge", [""])[0]
+                key = ping_key() if _CHALLENGE.fullmatch(challenge) else None
+                if key is not None:
+                    answer["proof"] = ping_proof(key, challenge, self.port(), folder)
+                return self.send_json(200, answer)
             if path == "/events":
                 return self.events(query)
             return self.send(404, _message_page("Not found", "Ask the person sharing for the link."))
