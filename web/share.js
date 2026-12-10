@@ -33,6 +33,8 @@ import {
   answeringRun,
   approvalKey,
   denialKey,
+  newParamQueue,
+  keyFrameNow,
 } from '/static/share-helpers.js';
 import { readTheme, saveTheme, applyTheme, resolveTheme } from '/static/theme.js';
 
@@ -84,6 +86,7 @@ const easyLines = {}; // the Easy address error and note as last drawn (none bef
 let noNetworkDrawn; // the "no network" line as last drawn (undefined before the first draw)
 const viewers = new Map(); // viewer id -> viewer
 const picks = newPickGuard(); // a stop while the screen picker is open wins over what is picked
+const paramQueue = newParamQueue(); // each video sender's parameter changes, one at a time
 
 // ---------- small helpers ----------
 
@@ -716,30 +719,45 @@ function videoSender(viewer) {
   return viewer.link && viewer.link.pc.getSenders().find((s) => s.track && s.track.kind === 'video');
 }
 
+// The viewer's quality level, after any change to the sender's parameters that is still under way.
 async function applyLevel(viewer) {
   const sender = videoSender(viewer);
   if (!sender) return;
   const level = LEVELS[viewer.tuner.level];
   viewer.appliedLevel = viewer.tuner.level;
-  try {
-    const params = sender.getParameters();
-    if (!params.encodings || !params.encodings.length) return;
-    params.encodings[0].maxBitrate = level.maxBitrate;
-    params.encodings[0].scaleResolutionDownBy = level.scale;
-    await sender.setParameters(params);
-  } catch {
-    viewer.appliedLevel = -1; // try again on the next round
-  }
-  try {
-    const params = sender.getParameters();
-    params.degradationPreference = settings.smooth ? 'maintain-framerate' : 'maintain-resolution';
-    await sender.setParameters(params);
-  } catch {
-    // not supported in every browser
-  }
+  await paramQueue(sender, async () => {
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings || !params.encodings.length) return;
+      params.encodings[0].active = true; // also turns back on an encoding that freshKeyFrame left off
+      params.encodings[0].maxBitrate = level.maxBitrate;
+      params.encodings[0].scaleResolutionDownBy = level.scale;
+      await sender.setParameters(params);
+    } catch {
+      viewer.appliedLevel = -1; // try again on the next round
+    }
+    try {
+      const params = sender.getParameters();
+      params.degradationPreference = settings.smooth ? 'maintain-framerate' : 'maintain-resolution';
+      await sender.setParameters(params);
+    } catch {
+      // not supported in every browser
+    }
+  });
+}
+
+// A key frame now, for a link that is back after a drop: else the viewer's picture looks live but stays frozen until
+// its browser next asks for one (up to 3 s). If the encoding was left off, the next round's applyLevel turns it on.
+async function freshKeyFrame(viewer) {
+  const sender = videoSender(viewer);
+  if (!sender) return;
+  await paramQueue(sender, async () => {
+    if (!(await keyFrameNow(sender))) viewer.appliedLevel = -1;
+  });
 }
 
 function watchLink(viewer, link) {
+  let wasDown = false; // disconnected or failed since it last connected
   link.pc.onconnectionstatechange = () => {
     if (viewer.link !== link) return;
     const state = link.pc.connectionState;
@@ -750,10 +768,14 @@ function watchLink(viewer, link) {
       // ICE restart WebRTC may find the bandwidth again from the start. The tuner keeps its level.
       viewer.sample = null;
       viewer.weak = weakBadge();
+      if (wasDown) freshKeyFrame(viewer);
+      wasDown = false;
     } else if (state === 'disconnected') {
+      wasDown = true;
       viewer.state = 'connecting';
       viewer.recoverTimer = setTimeout(() => recover(viewer, link), 3000);
     } else if (state === 'failed') {
+      wasDown = true;
       viewer.state = 'failed';
       recover(viewer, link);
     } else if (state === 'connecting' || state === 'new') {

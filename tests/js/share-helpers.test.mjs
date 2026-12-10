@@ -36,6 +36,8 @@ import {
   answeringRun,
   approvalKey,
   denialKey,
+  newParamQueue,
+  keyFrameNow,
 } from '../../web/share-helpers.js';
 
 test('the first device of a kind has no number, later ones are numbered', () => {
@@ -383,6 +385,125 @@ test('ending tracks never throws', () => {
   const stream = fakeStream();
   endTracks(stream);
   assert.deepEqual(stream.tracks.map((t) => t.stopped), [true, true]);
+});
+
+// ---------- the encoder ----------
+
+// A video sender as Chrome's behaves: setParameters takes a moment, refuses parameters read before the last change
+// landed (InvalidModificationError) and a second change while one is under way. `refuse` lists the setParameters
+// calls (0, 1, ...) to refuse anyway.
+function fakeSender({ refuse = [], generateKeyFrame } = {}) {
+  const sender = {
+    encoding: { active: true, maxBitrate: 8_000_000, scaleResolutionDownBy: 1 },
+    version: 0,
+    busy: false,
+    calls: [], // what each setParameters call asked for
+    getParameters() {
+      return { transactionId: String(this.version), encodings: [{ ...this.encoding }] };
+    },
+    async setParameters(params) {
+      const call = this.calls.length;
+      this.calls.push({ ...params.encodings[0] });
+      if (refuse.includes(call)) throw new Error('refused');
+      if (this.busy) throw new Error('InvalidStateError');
+      if (params.transactionId !== String(this.version)) throw new Error('InvalidModificationError');
+      this.busy = true;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      this.encoding = { ...params.encodings[0] };
+      this.version += 1;
+      this.busy = false;
+    },
+  };
+  if (generateKeyFrame) sender.generateKeyFrame = generateKeyFrame;
+  return sender;
+}
+
+// The quality change applyLevel makes: a lower bitrate, with the encoding on.
+async function lowerQuality(sender) {
+  const params = sender.getParameters();
+  params.encodings[0].active = true;
+  params.encodings[0].maxBitrate = 2_000_000;
+  await sender.setParameters(params);
+}
+
+test('a key frame from generateKeyFrame where the browser has it', async () => {
+  let asked = 0;
+  const sender = fakeSender({ generateKeyFrame: async () => { asked += 1; } });
+  assert.equal(await keyFrameNow(sender), true);
+  assert.equal(asked, 1);
+  assert.deepEqual(sender.calls, []); // the encoding is left alone
+});
+
+test('else the encoding is turned off and on again, each time from parameters read just before', async () => {
+  const sender = fakeSender();
+  assert.equal(await keyFrameNow(sender), true);
+  assert.deepEqual(sender.calls.map((c) => c.active), [false, true]);
+  assert.equal(sender.encoding.active, true);
+  assert.equal(sender.encoding.maxBitrate, 8_000_000); // the quality level stays
+});
+
+test('a generateKeyFrame that fails falls back to off and on', async () => {
+  const sender = fakeSender({ generateKeyFrame: async () => { throw new Error('InvalidStateError'); } });
+  assert.equal(await keyFrameNow(sender), true);
+  assert.deepEqual(sender.calls.map((c) => c.active), [false, true]);
+});
+
+test('turning the encoding off refused: it was never off, and nothing more is tried', async () => {
+  const sender = fakeSender({ refuse: [0] });
+  assert.equal(await keyFrameNow(sender), true);
+  assert.equal(sender.calls.length, 1);
+  assert.equal(sender.encoding.active, true);
+});
+
+test('turning it back on refused: says so, and the next quality change turns it on', async () => {
+  const sender = fakeSender({ refuse: [1] });
+  assert.equal(await keyFrameNow(sender), false);
+  assert.equal(sender.encoding.active, false);
+  await lowerQuality(sender);
+  assert.equal(sender.encoding.active, true);
+});
+
+test('a sender with no encodings or a closed connection: nothing to do, no throw', async () => {
+  const bare = { calls: 0, getParameters: () => ({ encodings: [] }), async setParameters() { this.calls += 1; } };
+  assert.equal(await keyFrameNow(bare), true);
+  assert.equal(bare.calls, 0);
+  const closed = { getParameters() { throw new Error('InvalidStateError'); }, async setParameters() {} };
+  assert.equal(await keyFrameNow(closed), true);
+});
+
+test("a sender's changes run one at a time, in order, and one that fails doesn't stop the next", async () => {
+  const queue = newParamQueue();
+  const sender = {};
+  const other = {};
+  const done = [];
+  let finishFirst;
+  const first = queue(sender, () => new Promise((resolve) => { done.push('first starts'); finishFirst = resolve; }));
+  const failing = queue(sender, async () => { done.push('failing'); throw new Error('refused'); });
+  const third = queue(sender, async () => { done.push('third'); return 3; });
+  await queue(other, async () => { done.push('another sender'); }); // not held up by the first sender's changes
+  assert.deepEqual(done, ['first starts', 'another sender']);
+  finishFirst();
+  await first;
+  await assert.rejects(failing, /refused/); // the caller still hears of it
+  assert.equal(await third, 3);
+  assert.deepEqual(done, ['first starts', 'another sender', 'failing', 'third']);
+});
+
+test('a key frame and a quality change at the same moment both land when queued', async () => {
+  // Not queued, the quality change comes while the key frame's first change is under way, and is refused.
+  const loose = fakeSender();
+  const [, refused] = await Promise.allSettled([keyFrameNow(loose), lowerQuality(loose)]);
+  assert.equal(refused.status, 'rejected');
+  assert.equal(loose.encoding.maxBitrate, 8_000_000);
+  // Queued: the key frame's off and on, then the quality change, each from fresh parameters.
+  const sender = fakeSender();
+  const queue = newParamQueue();
+  const keyFrame = queue(sender, () => keyFrameNow(sender));
+  const quality = queue(sender, () => lowerQuality(sender));
+  assert.equal(await keyFrame, true);
+  await quality;
+  assert.deepEqual(sender.calls.map((c) => c.active), [false, true, true]);
+  assert.deepEqual(sender.encoding, { active: true, maxBitrate: 2_000_000, scaleResolutionDownBy: 1 });
 });
 
 // ---------- screen readers ----------
