@@ -672,5 +672,5 @@ The last seven visible changes were agreed on 26 Nov 2026, and with them three p
 - **The easy address's mDNS responder**, three hardening points (LAN only):
   - a name longer than 255 bytes on the wire (RFC 1035) is refused, so a crafted query whose questions point back at a long chain of labels no longer costs the responder about 0.2 s;
   - the reply to a one-shot query names each kind of question once, so a query that repeats its question can't be bounced about three times larger to another device;
-  - the same answer goes to the group at most once a second (RFC 6762, section 6), except when another device probes for the name, which is answered at once.
+  - the same answer goes to the group at most once a second (RFC 6762, section 6), except when another device probes for the name, which is answered at once. Answers to probes are counted apart and held to one a quarter second (10 Dec 2026), as the RFC asks, so marking queries as probes no longer gets each one its own answer.
 - **HEAD requests** get the page's headers without its body, instead of "501 Unsupported method"; an event stream answers 405.
