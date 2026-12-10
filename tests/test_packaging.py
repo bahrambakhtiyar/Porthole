@@ -297,8 +297,9 @@ class MetainfoTest(unittest.TestCase):
         self.assertEqual(self.text("url[@type='homepage']"), "https://github.com/bahrambakhtiyar/Porthole")
         self.assertEqual(self.text("launchable[@type='desktop-id']"), "porthole.desktop")
         self.assertIsNotNone(self.root.find("content_rating[@type='oars-1.1']"))
-        release = self.root.find("releases/release")
-        self.assertEqual((release.get("version"), release.get("date")), ("0.1.0", "2026-11-26"))
+        releases = [(r.get("version"), r.get("date")) for r in self.root.findall("releases/release")]
+        self.assertEqual(releases[0], ("0.1.1", "2026-12-10"))  # newest first: software centres show it
+        self.assertEqual(releases[-1], ("0.1.0", "2026-11-26"))
         self.assertTrue(self.root.findall("description/p"))
 
 
