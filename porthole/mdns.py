@@ -21,6 +21,7 @@ TOP_BIT = 0x8000  # cache-flush in answers, unicast-response in questions
 LEGACY_TTL = 10  # RFC 6762 section 6.7: answers to one-shot queries live at most 10 s
 MAX_NAME = 255  # RFC 1035: bytes in a name on the wire, length bytes and the final 0 included
 MULTICAST_GAP = 1.0  # RFC 6762 section 6: the same answer goes to the group at most once a second
+PROBE_GAP = 0.25  # ...except an answer to a probe, which defends the name at once but at most once a quarter second
 
 
 def encode_name(name: str) -> bytes:
@@ -215,7 +216,7 @@ class Announcer:
         self._timer: threading.Timer | None = None
         self._running = False
         self._clock = clock
-        self._multicast_at: dict[bytes, float] = {}  # answer sent to the group -> when
+        self._multicast_at: dict[tuple[bool, bytes], float] = {}  # (to a probe?, answer sent to the group) -> when
 
     @property
     def hostname(self) -> str:
@@ -308,7 +309,7 @@ class Announcer:
                 time.sleep(0.05)  # one bad packet (e.g. a Windows ICMP reset): keep serving
                 continue
             for payload, destination in answer(data, source, self.hostname, self.ip, (self.group, self.port)):
-                if destination == (self.group, self.port) and not _is_probe(data) and self._sent_lately(payload):
+                if destination == (self.group, self.port) and self._sent_lately(payload, _is_probe(data)):
                     continue
                 try:
                     sock.sendto(payload, destination)
@@ -316,13 +317,15 @@ class Announcer:
                     pass
         self._running = False
 
-    def _sent_lately(self, payload: bytes) -> bool:
-        """Whether this answer went to the group less than MULTICAST_GAP ago; if not, it counts as sent now."""
+    def _sent_lately(self, payload: bytes, probe: bool = False) -> bool:
+        """Whether this answer went to the group less than MULTICAST_GAP ago (PROBE_GAP for answers to probes,
+        counted apart, so a probe is still answered at once after an ordinary query); if not, it counts as sent now."""
         now = self._clock()
-        last = self._multicast_at.get(payload)
-        if last is not None and now - last < MULTICAST_GAP:
+        key = (probe, payload)
+        last = self._multicast_at.get(key)
+        if last is not None and now - last < (PROBE_GAP if probe else MULTICAST_GAP):
             return True
-        self._multicast_at[payload] = now
+        self._multicast_at[key] = now
         return False
 
     def _announce(self, ttl: int) -> None:

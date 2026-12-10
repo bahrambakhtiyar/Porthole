@@ -2,11 +2,14 @@
 the sharer's local-only actions (quit, recording)."""
 
 import errno
+import hashlib
+import hmac
 import html
 import ipaddress
 import json
 import os
 import re
+import secrets
 import selectors
 import socket
 import socketserver
@@ -19,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
-from . import paths, qr, sandbox
+from . import appwindow, paths, qr, sandbox
 from .discovery import Discovery
 from .hub import Hub, HubError, device_label
 from .recorder import Recorder, RecorderError, folder_problem, open_folder
@@ -34,15 +37,21 @@ _TOKEN = re.compile(r"[A-Za-z0-9_-]{8,64}")  # a sharer page's token (fullmatch:
 _DEVICE_KEY = re.compile(r"[A-Za-z0-9_-]{8,64}(?:@[0-9A-Fa-f.:]{2,45})?")
 _SWITCHES = ("ask", "easy", "smooth")  # the sharer page's switches, kept for this run with its approvals
 REQUEST_TIMEOUT = 30
+# Connections from other devices (this PC's are never counted), so one device can't hold enough of them to use up
+# Porthole's file handles and lock everyone else out. A full limit closes the oldest connection that isn't an event
+# stream to make room; when every one is a stream, the new connection is refused.
+MAX_CONNECTIONS_PER_ADDRESS = 16  # one device at once (a browser opens at most 6 to one site)
+MAX_LAN_CONNECTIONS = 200  # all other devices together at once
+REQUEST_SECONDS = 10  # another device's whole request must be in by then, however slowly it trickles
+FILE_LIMIT = 1024  # the open-file limit asked for where it starts lower (macOS: 256); select() can't take more
 RETRY_SECONDS = 5  # how often the "nothing shared yet" page tries again
 ACCEPT_PAUSE_FIRST = 0.01  # the pause after a failed accept(), doubled after each failure in a row...
 ACCEPT_PAUSE_MAX = 0.5  # ...up to this
 ACCEPT_GAP_SECONDS = 1.0  # failures further apart than this (nothing was waiting in between) aren't in a row
 ACCEPT_STOP_SECONDS = 5.0  # accept() failing without a break for this long: the server can't take connections
 # accept() errors that pause like the rest but never stop the server: errors about one connection, which is dropped
-# from the queue (a phone that gave up while waiting, say), and running short of file handles or memory, which a
-# device on the network can cause for as long as it likes by holding connections open, and which ends when they
-# close. 10004, 10024 and 10055 are Windows' WSAEINTR, WSAEMFILE and WSAENOBUFS.
+# from the queue (a phone that gave up while waiting, say), and running short of file handles or memory, which ends
+# when connections close. 10004, 10024 and 10055 are Windows' WSAEINTR, WSAEMFILE and WSAENOBUFS.
 _PASSING_ACCEPT_NAMES = (
     "ECONNABORTED", "ECONNRESET", "EPROTO", "EINTR", "EAGAIN", "EWOULDBLOCK", "ETIMEDOUT",
     "ENETDOWN", "ENETUNREACH", "EHOSTDOWN", "EHOSTUNREACH", "ENONET", "ENOPROTOOPT", "EOPNOTSUPP",
@@ -68,6 +77,66 @@ def runs_from(folder: Path) -> str:
 
 
 APP_FOLDER = runs_from(paths.app_folder())  # reported by /api/ping
+
+# /api/ping's proof. Any program on this PC, another user's too, can listen on a port Porthole asks and answer as
+# Porthole, so a start of Porthole believes an answer only with a proof made with this user's key (see ping_proof).
+PING_KEY_FILE = "ping-key"  # in the user's own Porthole folder, readable by this user only
+PING_KEY_WAIT_SECONDS = 1.0  # how long a key file another start is writing just now gets to be complete
+_PING_KEY = re.compile(rb"[0-9a-f]{64}")
+_CHALLENGE = re.compile(r"[0-9a-f]{32}")  # fullmatch: `$` would let a final "\n" through
+
+
+def ping_key_folder() -> Path:
+    """The user's own Porthole folder: the one that holds the app window's browser profile."""
+    return Path(appwindow.profile_dir()).parent
+
+
+def _read_ping_key(path: Path) -> bytes | None:
+    try:
+        with open(path, "rb") as file:
+            if hasattr(os, "getuid"):
+                status = os.fstat(file.fileno())
+                if status.st_uid != os.getuid() or status.st_mode & 0o077:
+                    return None  # not this user's, or others may read it: no secret
+            key = file.read(65)
+    except OSError:
+        return None
+    return key if _PING_KEY.fullmatch(key) else None
+
+
+def ping_key() -> bytes | None:
+    """This user's key for /api/ping's proof, made once in a file only this user can read. None if it can't be read
+    or made: then no Porthole can prove itself, so none is opened or asked to quit on its word alone."""
+    try:
+        path = ping_key_folder() / PING_KEY_FILE
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except (OSError, RuntimeError, KeyError):  # RuntimeError, KeyError: no home folder to be found
+        return None
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        pass
+    except OSError:
+        return None
+    else:
+        try:
+            with os.fdopen(fd, "wb") as file:
+                file.write(secrets.token_hex(32).encode())
+        except OSError:
+            return None
+    deadline = time.monotonic() + PING_KEY_WAIT_SECONDS
+    while True:
+        key = _read_ping_key(path)
+        if key is not None or time.monotonic() >= deadline:
+            return key
+        time.sleep(0.05)  # another start may be writing it just now
+
+
+def ping_proof(key: bytes, challenge: str, port: int, folder: str) -> str:
+    """/api/ping's answer to the asker's fresh `challenge`: an HMAC with this user's key that also covers the port it
+    answers on, so a program on another port can't pass a real Porthole's answer on as its own, and the folder."""
+    message = json.dumps(["porthole-ping", challenge, port, folder]).encode()
+    return hmac.new(key, message, hashlib.sha256).hexdigest()
 
 _STATIC = {
     "share.js": "text/javascript; charset=utf-8",
@@ -314,12 +383,128 @@ class AcceptGuard:
         self._last = self._clock()
 
 
+def _raise_file_limit() -> None:
+    """Ask for FILE_LIMIT open files where the soft limit is lower, never above the hard limit and never lowering it,
+    so the connection limits fit. Nothing where there is no `resource` module (Windows)."""
+    try:
+        import resource
+    except ImportError:
+        return
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft == resource.RLIM_INFINITY or soft >= FILE_LIMIT:
+            return
+        wanted = FILE_LIMIT if hard == resource.RLIM_INFINITY else min(FILE_LIMIT, hard)
+        if wanted > soft:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+    except (OSError, ValueError):
+        pass
+
+
+class _LanConnection:
+    """A connection from another device, while it counts towards the limits."""
+
+    __slots__ = ("request", "address", "since", "answered", "stream")
+
+    def __init__(self, request, address: str, since: float):
+        self.request = request
+        self.address = address
+        self.since = since
+        self.answered = False  # its whole request is in (the reply has started)
+        self.stream = False  # an event stream: never closed to make room
+
+
+class _LanHandler(BaseHTTPRequestHandler):
+    def send_response(self, *args, **kwargs):
+        """A reply starting means the whole request is in, so REQUEST_SECONDS no longer applies."""
+        answered = getattr(self.server, "request_answered", None)
+        if answered is not None:
+            answered(self.request)
+        super().send_response(*args, **kwargs)
+
+
 class LanServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, is_local: Callable[[str], bool] = is_loopback, **kwargs):
         self.accept_guard = AcceptGuard()
+        self._is_local = is_local  # this PC: never counted
+        self._clock = time.monotonic
+        self._lan_lock = threading.Lock()
+        self._lan: dict = {}  # request socket -> _LanConnection, for other devices' connections
+        self._per_address: dict[str, int] = {}
+        _raise_file_limit()
         super().__init__(*args, **kwargs)
+
+    def verify_request(self, request, client_address) -> bool:
+        """Count another device's connection before it gets a thread, making room as MAX_CONNECTIONS_PER_ADDRESS and
+        MAX_LAN_CONNECTIONS allow. False refuses it: socketserver closes it at once."""
+        address = _plain_ip(str(client_address[0]))
+        if self._is_local(address):
+            return True
+        with self._lan_lock:
+            if self._per_address.get(address, 0) >= MAX_CONNECTIONS_PER_ADDRESS and not self._close_oldest(address):
+                return False
+            if len(self._lan) >= MAX_LAN_CONNECTIONS and not self._close_oldest(None):
+                return False
+            self._lan[request] = _LanConnection(request, address, self._clock())
+            self._per_address[address] = self._per_address.get(address, 0) + 1
+        return True
+
+    def request_answered(self, request) -> None:
+        with self._lan_lock:
+            conn = self._lan.get(request)
+            if conn is not None:
+                conn.answered = True
+
+    def stream_started(self, request) -> None:
+        with self._lan_lock:
+            conn = self._lan.get(request)
+            if conn is not None:
+                conn.answered = conn.stream = True
+
+    def service_actions(self) -> None:
+        """Run by serve_forever on every pass: close other devices' connections whose request isn't in after
+        REQUEST_SECONDS, however slowly it has been trickling in."""
+        super().service_actions()
+        now = self._clock()
+        with self._lan_lock:
+            for conn in [c for c in self._lan.values() if not c.answered and now - c.since >= REQUEST_SECONDS]:
+                self._close(conn)
+
+    def shutdown_request(self, request) -> None:
+        """Called once for every accepted connection (handled, refused, or its thread failed to start): it stops
+        counting before its socket closes, unless it was closed to make room and so already stopped."""
+        with self._lan_lock:
+            conn = self._lan.pop(request, None)
+            if conn is not None:
+                self._uncount(conn.address)
+        super().shutdown_request(request)
+
+    def _close_oldest(self, address: str | None) -> bool:
+        """Close the oldest connection that isn't an event stream (from `address` only, unless None). Lock held."""
+        candidates = [c for c in self._lan.values() if not c.stream and (address is None or c.address == address)]
+        if not candidates:
+            return False
+        self._close(min(candidates, key=lambda c: c.since))
+        return True
+
+    def _close(self, conn: _LanConnection) -> None:
+        """Stop counting `conn` and cut it off; its handler thread then ends and closes it. Lock held, so its socket
+        can't have been closed meanwhile (shutdown_request takes it out under the lock first)."""
+        del self._lan[conn.request]
+        self._uncount(conn.address)
+        try:
+            conn.request.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def _uncount(self, address: str) -> None:
+        left = self._per_address[address] - 1
+        if left:
+            self._per_address[address] = left
+        else:
+            del self._per_address[address]
 
     def get_request(self):
         """Accept a connection. A failure pauses (see AcceptGuard) and is passed on, so socketserver skips it as
@@ -434,7 +619,7 @@ def make_server(
     def current_urls() -> list[str]:
         return list(viewer_urls() if callable(viewer_urls) else viewer_urls)
 
-    class Handler(BaseHTTPRequestHandler):
+    class Handler(_LanHandler):
         server_version = "LanShare"
         sys_version = ""
         timeout = REQUEST_TIMEOUT
@@ -611,7 +796,13 @@ def make_server(
             if path == "/api/ping":
                 if not self.local():
                     return self.send_json(403, {"error": "local only"})
-                return self.send_json(200, {"app": "porthole", "folder": APP_FOLDER})
+                folder = APP_FOLDER
+                answer = {"app": "porthole", "folder": folder}
+                challenge = query.get("challenge", [""])[0]
+                key = ping_key() if _CHALLENGE.fullmatch(challenge) else None
+                if key is not None:
+                    answer["proof"] = ping_proof(key, challenge, self.port(), folder)
+                return self.send_json(200, answer)
             if path == "/events":
                 return self.events(query)
             return self.send(404, _message_page("Not found", "Ask the person sharing for the link."))
@@ -726,6 +917,7 @@ def make_server(
                     discovery.guest_left(self.client_ip())
 
         def start_stream(self) -> None:
+            self.server.stream_started(self.request)
             self.send_response(200)
             for key, value in _HEADERS.items():
                 self.send_header(key, value)
@@ -903,7 +1095,7 @@ def make_server(
                 return self.send_json(err.status, payload)
             return self.send_json(404, {"error": "not found"})
 
-    return LanServer(("0.0.0.0", port), Handler)
+    return LanServer(("0.0.0.0", port), Handler, is_local=is_local)
 
 
 def make_redirect_server(
@@ -913,7 +1105,7 @@ def make_redirect_server(
     files but the message pages' style sheet (from `web_dir`), for its own "Use the link" page."""
     style = (web_dir or paths.web_dir()) / "style.css"
 
-    class RedirectHandler(BaseHTTPRequestHandler):
+    class RedirectHandler(_LanHandler):
         server_version = "Porthole"
         sys_version = ""
         timeout = REQUEST_TIMEOUT

@@ -6,10 +6,12 @@ Stop: Ctrl+C, the Quit button on the sharer page, or closing the page's own app 
 
 import argparse
 import errno
+import hmac
 import ipaddress
 import json
 import os
 import re
+import secrets
 import shlex
 import signal
 import socket
@@ -28,7 +30,7 @@ from porthole.discovery import Discovery
 from porthole.hub import Hub
 from porthole.netinfo import lan_addresses
 from porthole.recorder import Recorder, default_record_dir
-from porthole.webserver import AcceptFailed, make_redirect_server, make_server, runs_from
+from porthole.webserver import AcceptFailed, make_redirect_server, make_server, ping_key, ping_proof, runs_from
 
 APP_FOLDER = paths.app_folder()  # the folder Porthole runs from (the program's folder when built)
 ADDRESS_SECONDS = 10  # how often the PC's network addresses are read again
@@ -315,17 +317,27 @@ def _direct():
 
 
 def _running_porthole(port: int) -> dict | None:
-    """What a Porthole already on this port says about itself; None if it isn't Porthole or doesn't answer
-    within PING_SECONDS (one whose server is stuck, say)."""
+    """What a Porthole already on this port says about itself; None if it isn't Porthole, can't prove it is one
+    this user runs (any program on this PC, another user's too, can listen there and answer as Porthole: see
+    webserver.ping_proof), or doesn't answer within PING_SECONDS (one whose server is stuck, say)."""
+    key = ping_key()
+    if key is None:
+        return None
+    challenge = secrets.token_hex(16)
     try:
-        with _direct().open(f"http://127.0.0.1:{port}/api/ping", timeout=PING_SECONDS) as resp:
+        with _direct().open(f"http://127.0.0.1:{port}/api/ping?challenge={challenge}", timeout=PING_SECONDS) as resp:
             info = json.loads(resp.read())
     except urllib.error.HTTPError as err:  # something else answered
         err.close()
         return None
     except Exception:
         return None
-    return info if isinstance(info, dict) and info.get("app") == "porthole" else None
+    if not isinstance(info, dict) or info.get("app") != "porthole":
+        return None
+    folder, proof = info.get("folder"), info.get("proof")
+    if not isinstance(folder, str) or not isinstance(proof, str) or not proof.isascii():
+        return None
+    return info if hmac.compare_digest(proof, ping_proof(key, challenge, port, folder)) else None
 
 
 def ask_to_quit(port: int) -> bool:
@@ -345,10 +357,10 @@ def ask_to_quit(port: int) -> bool:
 
 
 def same_folder(info: dict) -> bool:
-    """Whether the running Porthole runs from this folder (an older one that doesn't say counts as the same)."""
+    """Whether the running Porthole runs from this folder. One that doesn't say is never taken for this copy."""
     folder = info.get("folder")
     if not isinstance(folder, str) or not folder:
-        return True
+        return False
     norm = lambda path: os.path.normcase(os.path.realpath(path))  # noqa: E731
     return norm(folder) == norm(runs_from(APP_FOLDER))
 

@@ -1651,6 +1651,13 @@ class BindTest(unittest.TestCase):
 
 
 class HelpersTest(unittest.TestCase):
+    def setUp(self):
+        keys = tempfile.TemporaryDirectory()  # the ping key these starts use: never the user's real one
+        self.addCleanup(keys.cleanup)
+        patcher = mock.patch.object(webserver, "ping_key_folder", lambda: Path(keys.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_is_loopback(self):
         self.assertTrue(is_loopback("127.0.0.1"))
         self.assertTrue(is_loopback("::1"))
@@ -2178,6 +2185,206 @@ class AcceptStopsServerTest(unittest.TestCase):
         # The page stops offering the plain `<name>.local` address, which now only gets "connection refused".
         self.assertIsNone(discovery.short_port)
         self.assertIsNone(discovery.state()["short_url"])
+
+
+class LanLimitsTest(unittest.TestCase):
+    """Connections from other devices are counted before they get a thread: at most MAX_CONNECTIONS_PER_ADDRESS from
+    one device and MAX_LAN_CONNECTIONS from all of them, and each must send its whole request within REQUEST_SECONDS.
+    A full limit makes way by closing the oldest connection that isn't an event stream. This PC is never counted."""
+
+    class Sock:
+        def __init__(self):
+            self.shut = []
+            self.closed = False
+
+        def shutdown(self, how):
+            self.shut.append(how)
+
+        def close(self):
+            self.closed = True
+
+    def setUp(self):
+        self.server = LanServer(("127.0.0.1", 0), webserver.BaseHTTPRequestHandler, is_local=lambda ip: ip == "127.0.0.1")
+        self.addCleanup(self.server.server_close)
+        self.now = [0.0]
+        self.server._clock = lambda: self.now[0]
+
+    def limits(self, per_address, total):
+        for name, value in (("MAX_CONNECTIONS_PER_ADDRESS", per_address), ("MAX_LAN_CONNECTIONS", total)):
+            patcher = mock.patch.object(webserver, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def connect(self, ip):
+        sock = self.Sock()
+        self.now[0] += 1
+        return sock, self.server.verify_request(sock, (ip, 40000))
+
+    def test_one_device_makes_way_with_its_own_oldest_connection(self):
+        self.limits(per_address=3, total=200)
+        first, second, third = (self.connect("192.168.1.5")[0] for _ in range(3))
+        other, _ = self.connect("192.168.1.6")
+        newest, admitted = self.connect("192.168.1.5")
+        self.assertTrue(admitted)
+        self.assertEqual(first.shut, [socket.SHUT_RDWR])
+        for sock in (second, third, other, newest):
+            self.assertEqual(sock.shut, [])
+        self.assertEqual(self.server._per_address, {"192.168.1.5": 3, "192.168.1.6": 1})
+
+    def test_all_devices_together_make_way_with_the_oldest(self):
+        self.limits(per_address=3, total=4)
+        socks = [self.connect(ip)[0] for ip in ("192.168.1.5", "192.168.1.6", "192.168.1.7", "192.168.1.8")]
+        newest, admitted = self.connect("192.168.1.9")
+        self.assertTrue(admitted)
+        self.assertEqual(socks[0].shut, [socket.SHUT_RDWR])
+        self.assertEqual([s.shut for s in socks[1:]], [[], [], []])
+        self.assertEqual(sum(self.server._per_address.values()), 4)
+
+    def test_event_streams_are_never_closed_to_make_room(self):
+        self.limits(per_address=2, total=200)
+        streams = [self.connect("192.168.1.5")[0] for _ in range(2)]
+        for sock in streams:
+            self.server.stream_started(sock)
+        refused, admitted = self.connect("192.168.1.5")
+        self.assertFalse(admitted)
+        self.assertEqual([s.shut for s in streams], [[], []])
+        self.assertTrue(self.connect("192.168.1.6")[1])  # another device still gets in
+
+    def test_this_pc_is_never_counted_or_closed(self):
+        self.limits(per_address=2, total=2)
+        for _ in range(50):
+            self.assertTrue(self.connect("127.0.0.1")[1])
+        self.assertEqual(self.server._per_address, {})
+        self.now[0] += 100
+        self.server.service_actions()
+
+    def test_a_slot_is_given_back_once(self):
+        self.limits(per_address=2, total=200)
+        sock, _ = self.connect("192.168.1.5")
+        old, _ = self.connect("192.168.1.5")
+        self.connect("192.168.1.5")  # closes `sock`, the oldest, to make way
+        self.server.shutdown_request(sock)  # its thread ends later: already given back, so nothing more
+        self.assertEqual(self.server._per_address, {"192.168.1.5": 2})
+        self.server.shutdown_request(old)
+        self.assertEqual(self.server._per_address, {"192.168.1.5": 1})
+        self.assertTrue(old.closed)
+        refused = self.Sock()
+        self.server.shutdown_request(refused)  # a connection never counted (refused, say)
+        self.assertEqual(self.server._per_address, {"192.168.1.5": 1})
+
+    def test_a_request_that_isnt_in_on_time_is_closed(self):
+        self.limits(per_address=16, total=200)
+        idle, _ = self.connect("192.168.1.5")
+        answered, _ = self.connect("192.168.1.5")
+        stream, _ = self.connect("192.168.1.6")
+        self.server.request_answered(answered)
+        self.server.stream_started(stream)
+        self.now[0] += webserver.REQUEST_SECONDS - 3
+        self.server.service_actions()
+        self.assertEqual(idle.shut, [])
+        self.now[0] += 2
+        self.server.service_actions()
+        self.assertEqual(idle.shut, [socket.SHUT_RDWR])
+        self.assertEqual((answered.shut, stream.shut), ([], []))
+        self.assertEqual(self.server._per_address, {"192.168.1.5": 1, "192.168.1.6": 1})
+
+
+class LanLimitsServedTest(unittest.TestCase):
+    """The limits on a real server: another device (127.0.0.1, with is_local saying no) gets its page while idle
+    connections fill its limit, and a request trickled in too slowly is closed, while an event stream stays."""
+
+    def setUp(self):
+        self.server = make_server(Hub(room="room1"), 0, WEB, [VIEWER_URL], is_local=lambda ip: False)
+        thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.port = self.server.server_address[1]
+
+    def counted(self, n):
+        deadline = time.monotonic() + 5
+        while sum(self.server._per_address.values()) != n:
+            self.assertLess(time.monotonic(), deadline, self.server._per_address)
+            time.sleep(0.02)
+
+    def raw(self):
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        self.addCleanup(sock.close)
+        return sock
+
+    def stream(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/events?room=room1&role=viewer&client=abcdefgh", headers={"Host": f"127.0.0.1:{self.port}"})
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        return resp
+
+    def test_idle_connections_make_way_for_a_real_request(self):
+        with mock.patch.object(webserver, "MAX_CONNECTIONS_PER_ADDRESS", 3):
+            self.stream()
+            self.counted(1)
+            first, second = self.raw(), self.raw()
+            self.counted(3)
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            self.addCleanup(conn.close)
+            conn.request("GET", "/v/room1", headers={"Host": f"127.0.0.1:{self.port}"})
+            self.assertEqual(conn.getresponse().status, 200)
+            self.assertEqual(first.recv(1), b"")  # the oldest idle one was closed to make way
+            second.settimeout(0.2)
+            with self.assertRaises(socket.timeout):
+                second.recv(1)
+            self.assertEqual(sum(1 for c in self.server._lan.values() if c.stream), 1)
+
+    def test_a_request_trickled_in_too_slowly_is_closed(self):
+        with mock.patch.object(webserver, "REQUEST_SECONDS", 0.5):
+            self.stream()
+            slow = self.raw()
+            slow.sendall(b"GET /v/room1 HTTP/1.0\r\n")
+            self.counted(2)
+            slow.settimeout(5)
+            self.assertEqual(slow.recv(1), b"")
+            self.counted(1)
+            self.assertEqual(sum(1 for c in self.server._lan.values() if c.stream), 1)
+
+
+class FileLimitTest(unittest.TestCase):
+    """The open-file limit is raised to FILE_LIMIT where it starts lower (macOS: 256), never above the hard limit,
+    never lowered, and never past 1024 (appwindow uses select(), which can't take higher file numbers)."""
+
+    class Resource:
+        RLIMIT_NOFILE = 7
+        RLIM_INFINITY = -1
+
+        def __init__(self, soft, hard):
+            self.limits = (soft, hard)
+            self.set = []
+
+        def getrlimit(self, which):
+            return self.limits
+
+        def setrlimit(self, which, limits):
+            self.set.append(limits)
+
+    def raised(self, soft, hard):
+        fake = self.Resource(soft, hard)
+        with mock.patch.dict("sys.modules", {"resource": fake}):
+            webserver._raise_file_limit()
+        return fake.set
+
+    def test_raised_where_it_starts_low(self):
+        self.assertEqual(self.raised(256, 10240), [(1024, 10240)])
+        self.assertEqual(self.raised(256, -1), [(1024, -1)])
+
+    def test_never_above_the_hard_limit_or_lowered(self):
+        self.assertEqual(self.raised(256, 512), [(512, 512)])
+        self.assertEqual(self.raised(1024, 4096), [])
+        self.assertEqual(self.raised(4096, 8192), [])
+        self.assertEqual(self.raised(-1, -1), [])
+
+    def test_nothing_without_the_resource_module(self):
+        with mock.patch.dict("sys.modules", {"resource": None}):
+            webserver._raise_file_limit()  # Windows: no error
 
 
 if __name__ == "__main__":

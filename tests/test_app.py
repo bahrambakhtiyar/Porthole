@@ -746,6 +746,13 @@ class ReportErrorTest(unittest.TestCase):
 
 
 class AlreadyRunningTest(unittest.TestCase):
+    def setUp(self):
+        keys = tempfile.TemporaryDirectory()  # the ping key both sides use: never the user's real one
+        self.addCleanup(keys.cleanup)
+        patcher = mock.patch.object(webserver, "ping_key_folder", lambda: Path(keys.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def running_server(self):
         server = make_server(Hub(), 0, WEB, [])
         threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
@@ -840,17 +847,13 @@ class AlreadyRunningTest(unittest.TestCase):
         self.assertEqual(self.reported, [(message, True, True)])
         self.assertEqual(self.opened, [])
 
-    def test_an_older_porthole_without_a_folder_counts_as_the_same(self):
-        self.assertTrue(app.same_folder({"app": "porthole"}))
+    def test_an_answer_without_a_folder_is_never_this_copy(self):
+        # Such an answer used to count as this copy, so whatever gave it had its page opened as the sharer page.
+        self.assertFalse(app.same_folder({"app": "porthole"}))
         self.assertTrue(app.same_folder({"app": "porthole", "folder": str(app.APP_FOLDER)}))
-        self.assertTrue(app.same_folder({"app": "porthole", "folder": 42}))
+        self.assertFalse(app.same_folder({"app": "porthole", "folder": 42}))
+        self.assertFalse(app.same_folder({"app": "porthole", "folder": ""}))
         self.assertFalse(app.same_folder({"app": "porthole", "folder": "/elsewhere"}))
-        port = self.running_server()
-        with mock.patch.object(app, "_running_porthole", lambda port: {"app": "porthole"}):
-            code, out = self.run_main(port, "--no-browser")
-        self.assertEqual(code, 0)
-        self.assertIn(f"Already running: http://127.0.0.1:{port}/share", out)  # --no-browser: nothing opened
-        self.assertNotIn("Opened", out)
 
     def test_opens_an_app_window_but_never_ties_this_copy_to_it(self):
         port = self.running_server()

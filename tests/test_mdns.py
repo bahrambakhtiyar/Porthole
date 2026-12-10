@@ -346,6 +346,25 @@ class AnnouncerTest(unittest.TestCase):
         self.addCleanup(announcer.stop)
         self.assertTrue(wait_for(lambda: len(sock.sent) == 4))
 
+    def test_probe_answers_are_held_to_one_a_quarter_second(self):
+        # RFC 6762 section 6: answers to probes may skip the one-second limit, but not more than once per 250 ms;
+        # without this, marking each query as a probe made every one get its own answer on the group.
+        now = [100.0]
+        name = NAME.replace("screen", "porthole")
+        probe = bytearray(query(name, qtype=TYPE_ANY))
+        probe[9] = 1  # an authority record: a probe
+        sock = FakeSocket([(bytes(probe), self.SOURCE)] * 3)
+        announcer = Announcer("porthole", IP, join=False, probe=False, clock=lambda: now[0])
+        announcer._open = lambda: sock
+        announcer.start()
+        self.addCleanup(announcer.stop)
+        self.assertTrue(wait_for(lambda: not sock.events))
+        time.sleep(0.05)
+        self.assertEqual(len(sock.sent), 1)
+        now[0] += 0.25
+        sock.events.append((bytes(probe), self.SOURCE))
+        self.assertTrue(wait_for(lambda: len(sock.sent) == 2))
+
     def test_stop_ends_serving(self):
         announcer = self.loopback(probe=False)
         announcer.start()
