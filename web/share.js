@@ -301,6 +301,7 @@ function testPicture() {
   canvas.height = 720;
   const ctx = canvas.getContext('2d');
   const picture = canvas.captureStream(30); // first: if it fails, no timer is left drawing a picture nobody can stop
+  if (window.testSound) picture.addTrack(testTone()); // before the timer too
   const started = performance.now();
   const timer = setInterval(() => {
     const t = (performance.now() - started) / 1000;
@@ -316,6 +317,22 @@ function testPicture() {
   }, 33);
   stopTestPicture = () => clearInterval(timer);
   return picture;
+}
+
+// Test mode: the picture comes with a steady tone while the page's `testSound` is set (the browser test sets it before
+// a Change, to share with sound or without). One tone for the page; each picture gets a copy of its track, so stopping
+// a picture's tracks leaves the tone for the next one.
+let toneTrack = null;
+function testTone() {
+  if (!toneTrack) {
+    const context = new AudioContext();
+    const oscillator = context.createOscillator();
+    const out = context.createMediaStreamDestination();
+    oscillator.connect(out);
+    oscillator.start();
+    toneTrack = out.stream.getAudioTracks()[0];
+  }
+  return toneTrack.clone();
 }
 
 async function pickStream() {
@@ -409,20 +426,22 @@ async function change() {
   const earlier = lastSaved; // the part before Change, as Porthole saved it
   if (!pick.keep(next)) return; // stopped while the old recording was closing
   const old = stream;
-  const kinds = (s) => s.getTracks().map((t) => t.kind).sort().join(',');
-  const sameKinds = old && kinds(old) === kinds(next);
   useStream(next);
+  // The same connections, also between a pick with sound and one without: a new one would show every viewer
+  // Connecting, start WebRTC's bandwidth estimate again from about 300 kbps and an Auto viewer's quality from full.
+  const video = next.getVideoTracks()[0] || null;
+  const audio = next.getAudioTracks()[0] || null;
   for (const [id, viewer] of viewers) {
     if (viewer.state === 'pending') continue;
-    if (sameKinds && viewer.link) {
-      for (const sender of viewer.link.pc.getSenders()) {
-        if (paused && sender.track && sender.track.kind === 'video') continue; // keeps the Paused card
-        const track = sender.track && next.getTracks().find((t) => t.kind === sender.track.kind);
-        if (track) sender.replaceTrack(track).catch(() => offerTo(id));
-      }
-    } else {
+    const videoOut = senderOf(viewer.link, 'video');
+    const audioOut = senderOf(viewer.link, 'audio');
+    if (!videoOut || !audioOut) {
       offerTo(id);
+      continue;
     }
+    if (!paused) videoOut.replaceTrack(video).catch(() => offerTo(id)); // paused: keeps the Paused card
+    audioOut.replaceTrack(audio).catch(() => offerTo(id));
+    signal.send(id, soundNews());
   }
   if (old) old.getTracks().forEach((t) => t.stop());
   if (wasRecording) {
@@ -715,8 +734,27 @@ function closeLink(viewer) {
   viewer.link = null;
 }
 
+// A connection's sender of one kind, found by its transceiver: the audio sender has no track while nothing is heard.
+function senderOf(link, kind) {
+  const transceiver = link && link.pc.getTransceivers().find((t) => t.receiver.track.kind === kind);
+  return transceiver ? transceiver.sender : null;
+}
+
 function videoSender(viewer) {
-  return viewer.link && viewer.link.pc.getSenders().find((s) => s.track && s.track.kind === 'video');
+  return senderOf(viewer.link, 'video');
+}
+
+// Every connection has one video and one audio sender, the audio one without a track when nothing is heard (offerTo),
+// so a viewer can't tell from its audio track whether there is sound. It is told after each offer and each Change.
+function soundNews() {
+  return { type: 'sound', on: Boolean(stream && stream.getAudioTracks().length) };
+}
+
+// The track on a new connection, or with none a sender that is negotiated all the same, for Change to fill in later
+// (replaceTrack) without a new offer.
+function addSender(pc, kind, track) {
+  if (track) pc.addTrack(track, stream);
+  else pc.addTransceiver(kind, { direction: 'sendonly', streams: [stream] });
 }
 
 // The viewer's quality level, after any change to the sender's parameters that is still under way.
@@ -797,7 +835,9 @@ async function recover(viewer, link) {
     const n = ++viewer.offerN;
     await link.pc.setLocalDescription(await link.pc.createOffer({ iceRestart: true }));
     if (viewer.link !== link) return;
-    await signal.send(viewer.id, { type: 'offer', sdp: link.pc.localDescription.sdp, n, restart: true });
+    const sent = signal.send(viewer.id, { type: 'offer', sdp: link.pc.localDescription.sdp, n, restart: true });
+    signal.send(viewer.id, soundNews()); // a viewer with no connection to restart answers it on a new one
+    await sent;
   } catch {
     if (viewer.link === link) offerTo(viewer.id);
   }
@@ -816,15 +856,18 @@ async function offerTo(id) {
   viewer.restartAt = 0;
   watchLink(viewer, link);
   // While paused, someone who joins gets the Paused card (and silence) too.
-  for (const track of stream.getTracks()) link.pc.addTrack(paused && track.kind === 'video' ? paused.track : track, stream);
+  addSender(link.pc, 'video', paused ? paused.track : stream.getVideoTracks()[0]);
+  addSender(link.pc, 'audio', stream.getAudioTracks()[0]);
   render();
   try {
     const n = ++viewer.offerN;
     await link.pc.setLocalDescription(await link.pc.createOffer());
     if (viewer.link !== link) return;
     const sent = signal.send(id, { type: 'offer', sdp: link.pc.localDescription.sdp, n });
-    // Right after the offer, in order (the viewer's page starts each new connection without the note): a device that
-    // joins while paused shows the "Paused" note too. A pause or Resume from now on reaches it on its own.
+    // Right after the offer, in order (the viewer's page starts each new connection without sound or the note): whether
+    // there is sound, and for a device that joins while paused the "Paused" note too. A Change, pause or Resume from
+    // now on reaches it on its own.
+    signal.send(id, soundNews());
     if (paused) signal.send(id, { type: 'paused' });
     await sent;
   } catch {

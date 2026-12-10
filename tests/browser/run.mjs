@@ -17,7 +17,8 @@
 //       recording started while paused and stopped
 //       before Resume says "Nothing was recorded." and leaves no file; Resume brings the picture back; Record, Pause,
 //       Change and Stop recording before Resume shows the part before Change as saved and leaves only that file;
-//       a Change whose pick can't be captured says why and leaves the share running,
+//       a Change whose pick can't be captured says why and leaves the share running; Change between a pick with sound
+//       and one without keeps every connection (no Connecting) and the viewers' Sound button follows,
 //   (e) too many new connections from one device get a clear refusal,
 //   (e2) a second page, in another browser (its own saved settings), waits, says whether the other page shares (in
 //       its status line too, with no Watching list), asks before its Quit cuts the share, and takes over with "Use
@@ -1092,6 +1093,49 @@ async function main() {
     await expectFrames(viewer2);
     await waitForCorner(viewer2, (blue) => blue > 42, 'the test picture, still shared after a Change that failed');
     log(`  a Change that fails says "${changeFailed}", and the share goes on`);
+    // Change between a pick with sound and one without keeps every connection: the sharer makes no new one, the viewers
+    // never show a screen over the picture (Connecting), and their Sound button follows. In test mode the page's
+    // `testSound` gives the next picture a tone.
+    await sharer.eval(`(() => {
+      const Real = window.RTCPeerConnection;
+      window.RealPeerConnection = Real;
+      window.peersMade = 0;
+      window.RTCPeerConnection = function (...args) {
+        window.peersMade += 1;
+        return new Real(...args);
+      };
+      window.RTCPeerConnection.prototype = Real.prototype;
+      return true;
+    })()`);
+    for (const page of [viewer1, viewer2]) {
+      // No sound yet, though the connection has an audio track: no Sound button.
+      check(await page.eval(`document.getElementById('unmute').hidden`), `${page.name} shows Sound with no sound shared`);
+      await page.eval(`(() => {
+        window.screensShown = [];
+        const overlay = document.getElementById('overlay');
+        new MutationObserver(() => overlay.hidden || window.screensShown.push(document.getElementById('status').textContent))
+          .observe(overlay, { attributes: true, childList: true, subtree: true, characterData: true });
+        return true;
+      })()`);
+    }
+    for (const sound of [true, false, true]) {
+      await sharer.eval(`(window.testSound = ${sound}, true)`);
+      await sharer.click('change');
+      for (const page of [viewer1, viewer2]) {
+        await page.waitFor(`document.getElementById('unmute').hidden === ${!sound}`, `Sound to ${sound ? 'show' : 'hide'} after Change`, 5000);
+      }
+      // The tone arrives on the connection the viewer already had: its audio track, silent until now, unmutes.
+      if (sound) await viewer1.waitFor(`document.getElementById('video').srcObject.getAudioTracks().some((t) => !t.muted)`, 'the tone to arrive', 5000);
+      await sleep(500); // a connection made again would show by now
+      check((await sharer.eval(`window.peersMade`)) === 0, `a Change ${sound ? 'to' : 'from'} sound made ${await sharer.eval('window.peersMade')} new connections`);
+      for (const page of [viewer1, viewer2]) {
+        const shown = await page.eval(`window.screensShown`);
+        check(!shown.length, `${page.name} showed ${JSON.stringify(shown)} after a Change ${sound ? 'to' : 'from'} sound`);
+      }
+    }
+    await sharer.eval(`(window.RTCPeerConnection = window.RealPeerConnection, true)`);
+    await expectFrames(viewer2);
+    log('  Change to a pick with sound, without, and with again keeps every connection; Sound shows and hides with it');
 
     // (e) Joining again and again from one device is refused, honestly, after 6 new connections in a
     // minute. Viewers 1 to 4 and viewer 2's reload were five, so the second bare try should be

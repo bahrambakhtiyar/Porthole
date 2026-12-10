@@ -85,6 +85,7 @@ let badge = weakBadge(); // the Weak signal badge's state
 let statsPrev = null;
 let playing = false;
 let sharerPaused = false; // the sharer paused: a small "Paused" note shows over the picture
+let sharerSound = false; // the sharer says this connection carries sound (its audio track is there either way)
 let screenShown = SCREENS.connecting; // the screen over the picture, or null
 let usingKeys = false; // the last input was a key, not a touch or a click
 let lastPointerAt = -Infinity; // when the last touch or click began
@@ -167,11 +168,13 @@ function setPlaying(on) {
   speak();
 }
 
+// Every connection has an audio track, with sound or without, and a track the sharer stops filling stays as it was:
+// Sound shows only while the sharer says there is sound.
 function updateSound() {
-  const incoming = video.srcObject;
-  const hasAudio = Boolean(incoming && incoming.getAudioTracks && incoming.getAudioTracks().length);
-  $('unmute').hidden = !hasAudio;
+  const focused = document.activeElement;
+  $('unmute').hidden = !(video.srcObject && sharerSound);
   $('unmute').setAttribute('aria-pressed', String(!video.muted));
+  keepBarFocus(focused); // Change to a pick without sound hides it while the picture plays
 }
 
 function closeLink() {
@@ -181,6 +184,7 @@ function closeLink() {
   statsPrev = null;
   badge = weakBadge();
   showPaused(false); // a new connection starts without it: the sharer says so again right after its offer
+  sharerSound = false; // likewise without sound, until the sharer says there is
   video.srcObject = null;
   setPlaying(false);
   updateSound();
@@ -289,6 +293,10 @@ function onMessage(msg) {
     case 'paused':
     case 'resumed':
       showPaused(msg.type === 'paused');
+      break;
+    case 'sound':
+      sharerSound = msg.on === true;
+      updateSound();
       break;
     case 'stopped':
     case 'sharer-left':

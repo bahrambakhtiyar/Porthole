@@ -839,6 +839,34 @@ class PagesTest(unittest.TestCase):
         self.assertIn("showPaused(false);", body_of(view, "function closeLink()"))
         self.assertIn("showPaused(sharerPaused);", body_of(view, "function setPlaying(on)"))
 
+    def test_change_with_or_without_sound_keeps_the_connections(self):
+        # Change between a pick with sound and one without gave every viewer a new connection (Connecting, WebRTC's
+        # estimate from the start, an Auto viewer back at full). Every connection has an audio sender now, and the
+        # viewer is told whether there is sound. The browser test checks the connections themselves.
+        script, view = read("share.js"), read("view.js")
+        offer = body_of(script, "async function offerTo(id)")
+        self.assertIn("addSender(link.pc, 'video', paused ? paused.track : stream.getVideoTracks()[0]);", offer)
+        self.assertIn("addSender(link.pc, 'audio', stream.getAudioTracks()[0]);", offer)
+        # A sender with no track still names the stream, so on the viewer its track joins the picture's stream.
+        self.assertIn("pc.addTransceiver(kind, { direction: 'sendonly', streams: [stream] });", body_of(script, "function addSender("))
+        # Right after the offer, in order, before "paused"; after an ICE restart's offer too.
+        sound = "signal.send(id, soundNews());"
+        self.assertLess(offer.index("type: 'offer'"), offer.index(sound))
+        self.assertLess(offer.index(sound), offer.index("if (paused) signal.send(id, { type: 'paused' });"))
+        restart = body_of(script, "async function recover(")
+        self.assertLess(restart.index("restart: true"), restart.index("signal.send(viewer.id, soundNews());"))
+        change = body_of(script, "async function change()")
+        self.assertNotIn("kinds", change)
+        self.assertIn("audioOut.replaceTrack(audio)", change)
+        self.assertIn(sound, change)
+        # Senders are found by their transceiver: the audio sender's track can be null.
+        self.assertIn("t.receiver.track.kind === kind", body_of(script, "function senderOf("))
+        self.assertNotIn("getSenders()", script)
+        # The viewer shows Sound only while the sharer says so, and starts each new connection without it.
+        self.assertIn("sharerSound = false;", body_of(view, "function closeLink()"))
+        self.assertIn("sharerSound = msg.on === true;", body_of(view, "function onMessage("))
+        self.assertNotIn("getAudioTracks", body_of(view, "function updateSound()"))
+
     def test_a_recording_with_no_picture_says_nothing_was_recorded(self):
         # Started while paused and stopped before Resume: the page tells Porthole no picture went in, and shows
         # Porthole's answer ("Nothing was recorded.", no Open folder) instead of a Saved line.
