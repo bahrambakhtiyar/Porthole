@@ -2379,6 +2379,8 @@ class LanLimitsServedTest(unittest.TestCase):
         conn.request("GET", "/events?room=room1&role=viewer&client=abcdefgh", headers={"Host": f"127.0.0.1:{self.port}"})
         resp = conn.getresponse()
         self.assertEqual(resp.status, 200)
+        # Kept until the test ends: a dropped response closes its socket, and the stream would end mid-test.
+        self.addCleanup(resp.close)
         return resp
 
     def test_idle_connections_make_way_for_a_real_request(self):
