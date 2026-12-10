@@ -65,6 +65,19 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.1.1" date="2026-12-10">
+      <description>
+        <p>Fixes for phones on Wi-Fi:</p>
+        <ul>
+          <li>No more Weak signal right after a phone connects on a good network.</li>
+          <li>A phone stepped down to lower quality by a short dip comes back to full sooner.</li>
+          <li>A phone that loses Wi-Fi for a moment is back within about a second, in the same place in the list.</li>
+          <li>Double tap to zoom works with an ordinary tap, and turning the phone keeps the zoomed part in view.</li>
+          <li>A viewer's messages count only from its own device, and the easy address answers more carefully on the network.</li>
+          <li>Other devices can hold only a limited number of connections, and Porthole opens or stops another Porthole only when it proves it is yours.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-11-26">
       <description>
         <p>First release.</p>
