@@ -30,7 +30,8 @@
 //       found Porthole gone, once the new run answers),
 //   (h) a device that reconnects while its old connection is still open (a locked phone, a Wi-Fi drop) keeps its one
 //       row, with its code, and isn't announced again; a reload names the connection before and takes its row back,
-//       which Porthole keeps a moment after its stream closes; a denied row stays denied.
+//       which Porthole keeps a moment after its stream closes; a denied row stays denied. The share has sound here:
+//       the phone shows Sound once let in, and again after its reload.
 // Start sharing with Ask on asks for notifications once, and never again after a refusal. The link comes back by
 // itself after "no network". Along the way it checks accessibility: names in Chrome's accessibility tree (also of a focused
 // viewer row, which must not read its live numbers), where keyboard focus lands after Start sharing,
@@ -1431,6 +1432,7 @@ async function main() {
       });
       const host = await openPage(cdp, 'reconnect sharer', `${backBase}/share?test=1`, { beforeLoad: recordSaid });
       await host.waitFor(`!document.getElementById('start').disabled && document.getElementById('busy').hidden`, 'the page to connect');
+      await host.eval(`(window.testSound = true, true)`); // a share with sound, which a device that joins hears of
       await host.click('start');
       await host.waitFor(`document.getElementById('state').textContent === 'Sharing'`, 'sharing to start');
       check(await host.eval(`document.getElementById('ask').checked`), 'Ask is off on a new page');
@@ -1468,6 +1470,11 @@ async function main() {
       log(`  the phone came back to its own row (code ${firstHello.code}), announced once; the connection before was closed`);
       await host.click(`allow-${firstHello.code}`);
       await expectFrames(phone);
+      // Its connection has an audio track with sound or without: the phone shows Sound because the sharer page says,
+      // right after the offer, that there is sound.
+      const soundShown = `!document.getElementById('unmute').hidden`;
+      await phone.waitFor(soundShown, 'Sound on a device let in to a share with sound', 5000);
+      log('  let in to a share with sound, the phone shows Sound');
       // A reload names this tab's connection before (kept in sessionStorage). Its old stream closes cleanly, and
       // Porthole keeps the row of a closed connection a moment (2 s), so the reloaded page takes it back: the same
       // row and code, let in without waiting again, and not announced. The new stream is held 1.1 s, as on a phone
@@ -1492,6 +1499,7 @@ async function main() {
       check(new URL(reloadUrl || 'http://x/').searchParams.get('prev') === keptId, `the reloaded page asked for ${reloadUrl}`);
       await expectFrames(phone);
       check(await phone.eval(`document.getElementById('code').hidden`), 'the phone had to wait again after its reload');
+      await phone.waitFor(soundShown, 'Sound after the reload', 5000);
       await host.waitFor(`document.querySelectorAll('#viewers > li').length === 1 && ${waitingRows} === 0`, 'one row for the phone after its reload', 5000);
       check(await host.eval(`Boolean(document.getElementById('viewer-${firstHello.code}'))`), `the reloaded phone lost its row with code ${firstHello.code}`);
       await sleep(2500); // past the wait for a reload: no second row, and the row stays
