@@ -84,7 +84,6 @@ APP_FOLDER = runs_from(paths.app_folder())  # reported by /api/ping
 # /api/ping's proof. Any program on this PC, another user's too, can listen on a port Porthole asks and answer as
 # Porthole, so a start of Porthole believes an answer only with a proof made with this user's key (see ping_proof).
 PING_KEY_FILE = "ping-key"  # in the user's own Porthole folder, readable by this user only
-PING_KEY_WAIT_SECONDS = 1.0  # how long a key file another start is writing just now gets to be complete
 _PING_KEY = re.compile(rb"[0-9a-f]{64}")
 _CHALLENGE = re.compile(r"[0-9a-f]{32}")  # fullmatch: `$` would let a final "\n" through
 
@@ -107,32 +106,53 @@ def _read_ping_key(path: Path) -> bytes | None:
     return key if _PING_KEY.fullmatch(key) else None
 
 
+def _fresh_key_file(path: Path) -> Path:
+    """A new key in a file of its own next to `path`, readable by this user only, and on disk before it is named."""
+    temp = path.with_name(f"{path.name}.{secrets.token_hex(8)}")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(secrets.token_hex(32).encode())
+            file.flush()
+            os.fsync(file.fileno())  # a power cut just after must not leave an empty key behind
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+    return temp
+
+
 def ping_key() -> bytes | None:
-    """This user's key for /api/ping's proof, made once in a file only this user can read. None if it can't be read
-    or made: then no Porthole can prove itself, so none is opened or asked to quit on its word alone."""
+    """This user's key for /api/ping's proof, in a file only this user can read. It is named only once it is complete,
+    and a damaged one (empty after a power cut) or one others can read (copied without its permissions) is replaced,
+    so no half-made file can stop this Porthole from proving itself for good. None if it can't be read or made: then
+    no Porthole can prove itself, so none is opened or asked to quit on its word alone."""
     try:
         path = ping_key_folder() / PING_KEY_FILE
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     except (OSError, RuntimeError, KeyError):  # RuntimeError, KeyError: no home folder to be found
         return None
+    key = _read_ping_key(path)
+    if key is not None:
+        return key
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        pass
+        temp = _fresh_key_file(path)
     except OSError:
         return None
-    else:
+    try:
         try:
-            with os.fdopen(fd, "wb") as file:
-                file.write(secrets.token_hex(32).encode())
+            os.link(temp, path)  # only if there is none: a key another start made just now is kept
+        except FileExistsError:
+            if _read_ping_key(path) is None:
+                os.replace(temp, path)  # damaged, others may read it, or not this user's: a new key
         except OSError:
-            return None
-    deadline = time.monotonic() + PING_KEY_WAIT_SECONDS
-    while True:
-        key = _read_ping_key(path)
-        if key is not None or time.monotonic() >= deadline:
-            return key
-        time.sleep(0.05)  # another start may be writing it just now
+            if path.exists():
+                return None
+            os.replace(temp, path)  # a file system without hard links
+    except OSError:
+        return None
+    finally:
+        temp.unlink(missing_ok=True)
+    return _read_ping_key(path)
 
 
 def ping_proof(key: bytes, challenge: str, port: int, folder: str) -> str:
@@ -448,7 +468,7 @@ class LanServer(ThreadingHTTPServer):
         with self._lan_lock:
             if self._per_address.get(address, 0) >= MAX_CONNECTIONS_PER_ADDRESS and not self._close_oldest(address):
                 return False
-            if len(self._lan) >= MAX_LAN_CONNECTIONS and not self._close_oldest(None):
+            if len(self._lan) >= MAX_LAN_CONNECTIONS and not self._make_room_for(address):
                 return False
             self._lan[request] = _LanConnection(request, address, self._clock())
             self._per_address[address] = self._per_address.get(address, 0) + 1
@@ -484,12 +504,24 @@ class LanServer(ThreadingHTTPServer):
                 self._uncount(conn.address)
         super().shutdown_request(request)
 
-    def _close_oldest(self, address: str | None) -> bool:
-        """Close the oldest connection that isn't an event stream (from `address` only, unless None). Lock held."""
-        candidates = [c for c in self._lan.values() if not c.stream and (address is None or c.address == address)]
+    def _close_oldest(self, address: str) -> bool:
+        """Close `address`'s oldest connection that isn't an event stream, one that hasn't sent its request yet (an
+        idle connection a browser opened ahead) before one being answered. Lock held."""
+        candidates = [c for c in self._lan.values() if not c.stream and c.address == address]
         if not candidates:
             return False
-        self._close(min(candidates, key=lambda c: c.since))
+        self._close(min(candidates, key=lambda c: (c.answered, c.since)))
+        return True
+
+    def _make_room_for(self, address: str) -> bool:
+        """All other devices together are at MAX_LAN_CONNECTIONS: the device holding the most gives way (an idle
+        connection first, then one being answered, then its oldest stream), if it holds more than `address` would with
+        this one. So a device holding many idle streams (from many addresses, say) can't lock the others out, and two
+        devices never push each other out in turn. Lock held."""
+        busiest = max(self._per_address, key=self._per_address.__getitem__)
+        if self._per_address[busiest] <= self._per_address.get(address, 0) + 1:
+            return False
+        self._close(min((c for c in self._lan.values() if c.address == busiest), key=lambda c: (c.stream, c.answered, c.since)))
         return True
 
     def _close(self, conn: _LanConnection) -> None:

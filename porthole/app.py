@@ -316,28 +316,35 @@ def _direct():
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never via a system proxy
 
 
-def _running_porthole(port: int) -> dict | None:
-    """What a Porthole already on this port says about itself; None if it isn't Porthole, can't prove it is one
-    this user runs (any program on this PC, another user's too, can listen there and answer as Porthole: see
-    webserver.ping_proof), or doesn't answer within PING_SECONDS (one whose server is stuck, say)."""
+def _ask_porthole(port: int) -> tuple[dict | None, bool]:
+    """What a Porthole already on this port says about itself, if it proves it is one this user runs (any program on
+    this PC, another user's too, can listen there and answer as Porthole: see webserver.ping_proof), and whether the
+    answer at least says it is Porthole (an older Porthole, without the proof, or another account's). (None, False)
+    if nothing answers as Porthole within PING_SECONDS (one whose server is stuck, say), or there is no key."""
     key = ping_key()
     if key is None:
-        return None
+        return None, False
     challenge = secrets.token_hex(16)
     try:
         with _direct().open(f"http://127.0.0.1:{port}/api/ping?challenge={challenge}", timeout=PING_SECONDS) as resp:
             info = json.loads(resp.read())
     except urllib.error.HTTPError as err:  # something else answered
         err.close()
-        return None
+        return None, False
     except Exception:
-        return None
+        return None, False
     if not isinstance(info, dict) or info.get("app") != "porthole":
-        return None
+        return None, False
     folder, proof = info.get("folder"), info.get("proof")
     if not isinstance(folder, str) or not isinstance(proof, str) or not proof.isascii():
-        return None
-    return info if hmac.compare_digest(proof, ping_proof(key, challenge, port, folder)) else None
+        return None, True
+    return (info, True) if hmac.compare_digest(proof, ping_proof(key, challenge, port, folder)) else (None, True)
+
+
+def _running_porthole(port: int) -> dict | None:
+    """What a Porthole already on this port says about itself; None if it isn't Porthole or can't prove it is one
+    this user runs (see _ask_porthole)."""
+    return _ask_porthole(port)[0]
 
 
 def ask_to_quit(port: int) -> bool:
@@ -371,7 +378,9 @@ class Start(NamedTuple):
     server: object = None
     port: int = DEFAULT_PORT
     note: str | None = None  # said once it runs: the port moved, or another Porthole was stopped
-    stopped_other: bool = False  # another Porthole was stopped: from a launcher the note shows on screen too
+    # Another Porthole was stopped, or one that can't prove it is this user's (an older version, another account's)
+    # holds the usual port: from a launcher the note shows on screen too.
+    stopped_other: bool = False
     running: dict | None = None  # a Porthole of this copy (or on an explicit --port) runs on `port`
     error: str | None = None
 
@@ -458,7 +467,12 @@ def start_server(build, wanted: int | None, command: str | None = None) -> Start
     reason = f"Port {port} is busy" if first.errno in _IN_USE else f"Port {port} can't be used here"
     who, stopped = "Porthole", False
     # Ask even when the port is refused as forbidden: Windows may refuse a port another Porthole holds that way.
-    running = _running_porthole(port)
+    running, claims = _ask_porthole(port)
+    if running is None and claims:
+        # Never opened or asked to quit on its word alone, but said on screen: its address, saved links and the
+        # easy address stay with it until it is quit.
+        reason = f"Another Porthole (an older version, or another account's) is using port {port}"
+        who, stopped = "this one", True
     if running is not None:
         if same_folder(running):
             return Start(port=port, running=running)  # a second click on the menu entry: never stop the share

@@ -127,6 +127,7 @@ class FakeBinderMixin(StartupMixin):
         self.busy = set()  # ports in use
         self.denied = set()  # ports that can't be used here (reserved, or need admin rights)
         self.portholes = {}  # port -> what a Porthole there says about itself
+        self.unproven = set()  # ports where something says it is Porthole but can't prove it is this user's
         self.quit_answer = True  # what a Porthole asked to quit says
         self.frees_port = True  # whether it then really lets go of its port
         self.any_port = 54321  # what port 0 gives
@@ -134,6 +135,7 @@ class FakeBinderMixin(StartupMixin):
         self.tried, self.pings, self.quits, self.servers = [], [], [], []
         for name, value in (
             ("_running_porthole", self.fake_ping),
+            ("_ask_porthole", lambda port: (self.fake_ping(port), port in self.unproven)),
             ("_held", lambda port: port in self.busy),
             ("ask_to_quit", self.fake_quit),
             ("QUIT_WAIT_SECONDS", 0.3),
@@ -1035,9 +1037,35 @@ class RealSocketsTest(StartupMixin, unittest.TestCase):
                 self.assertEqual(stand_in.quit_requests, [])
                 self.assertEqual(self.tried, [port, 0])
                 self.assertNotIn("Already running", self.output)
-                self.assertIn(f"Port {port} is busy, so Porthole uses port", self.output)
+                self.assertIn(
+                    f"Another Porthole (an older version, or another account's) is using port {port}, so this one uses port",
+                    self.output,
+                )
                 [opened] = self.opened
                 self.assertNotEqual(opened, f"http://127.0.0.1:{port}/share")
+
+    def test_from_a_launcher_an_unproven_porthole_on_the_usual_port_is_said_on_screen(self):
+        # Porthole 0.1.0 still running after an update answers without the proof: this one moves to another port,
+        # and from the menu that has to show, or there are two Portholes with nothing said.
+        self.loopback_only()
+        stand_in, port = self.stand_in(204, folder=OTHER, key=None)
+        with mock.patch.object(app, "DEFAULT_PORT", port):
+            self.assertEqual(self.run_main("--launcher", binder=self.real_binder()), 0)
+        time.sleep(0.2)  # the notice shows from its own thread
+        self.assertTrue(any("Another Porthole (an older version" in message for message, _ in self.dialogs), self.dialogs)
+        self.assertEqual(stand_in.quit_requests, [])
+
+    def test_a_program_that_isnt_porthole_on_the_usual_port_moves_quietly(self):
+        self.loopback_only()
+        with socket.socket() as held:
+            held.bind(("0.0.0.0", 0))
+            held.listen()
+            port = held.getsockname()[1]
+            with mock.patch.object(app, "DEFAULT_PORT", port), mock.patch.object(app, "PING_SECONDS", 0.2):
+                self.assertEqual(self.run_main("--launcher", binder=self.real_binder()), 0)
+        self.assertIn(f"Port {port} is busy, so Porthole uses port", self.output)
+        time.sleep(0.2)
+        self.assertEqual(self.dialogs, [])
 
     def test_an_answer_on_a_spare_port_without_the_proof_isnt_opened(self):
         # The default port is free and a program holds a spare port, answering as this very copy: this one starts.
@@ -1092,10 +1120,9 @@ class PingKeyTest(unittest.TestCase):
         keys = tempfile.TemporaryDirectory()
         self.addCleanup(keys.cleanup)
         self.folder = Path(keys.name) / "porthole"
-        for name, value in (("ping_key_folder", lambda: self.folder), ("PING_KEY_WAIT_SECONDS", 0.1)):
-            patcher = mock.patch.object(webserver, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(webserver, "ping_key_folder", lambda: self.folder)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_made_once_and_kept(self):
         key = webserver.ping_key()
@@ -1106,29 +1133,69 @@ class PingKeyTest(unittest.TestCase):
         if os.name != "nt":
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
-    @unittest.skipIf(os.name == "nt", "POSIX file modes")
-    def test_a_key_others_can_read_is_no_secret(self):
-        webserver.ping_key()
-        (self.folder / webserver.PING_KEY_FILE).chmod(0o644)
-        self.assertIsNone(webserver.ping_key())
+    def key_file(self):
+        return self.folder / webserver.PING_KEY_FILE
 
-    def test_a_damaged_key_file_is_no_key(self):
-        self.folder.mkdir()
-        (self.folder / webserver.PING_KEY_FILE).write_bytes(b"")
+    def assert_private_key(self, key):
+        self.assertRegex(key, rb"\A[0-9a-f]{64}\Z")
+        self.assertEqual(self.key_file().read_bytes(), key)
         if os.name != "nt":
-            (self.folder / webserver.PING_KEY_FILE).chmod(0o600)
-        self.assertIsNone(webserver.ping_key())
+            self.assertEqual(self.key_file().stat().st_mode & 0o777, 0o600)
+        self.assertEqual([p.name for p in self.folder.iterdir()], [webserver.PING_KEY_FILE])  # no temporary file left
+
+    @unittest.skipIf(os.name == "nt", "POSIX file modes")
+    def test_a_key_others_can_read_is_replaced(self):
+        # Copied or restored without its permissions: no secret any more, so a new key, readable by this user only.
+        old = webserver.ping_key()
+        self.key_file().chmod(0o644)
+        new = webserver.ping_key()
+        self.assertNotEqual(new, old)
+        self.assert_private_key(new)
+
+    def test_a_damaged_key_file_is_replaced(self):
+        # Empty after a power cut, or not a key at all: a new one, so this Porthole can prove itself again.
+        for damaged in (b"", b"not a key", b"ab" * 31):
+            self.folder.mkdir(exist_ok=True)
+            self.key_file().write_bytes(damaged)
+            if os.name != "nt":
+                self.key_file().chmod(0o600)
+            self.assert_private_key(webserver.ping_key())
+
+    def test_a_failed_write_leaves_no_key_file_and_the_next_start_makes_one(self):
+        # A full disk or quota at the first start: nothing half-written stays to stop every later start.
+        real_fdopen = os.fdopen
+
+        def full_disk(fd, *args, **kwargs):
+            file = real_fdopen(fd, *args, **kwargs)
+            file.write = mock.Mock(side_effect=OSError(errno.ENOSPC, "No space left on device"))
+            return file
+
+        with mock.patch.object(webserver.os, "fdopen", full_disk):
+            self.assertIsNone(webserver.ping_key())
+        self.assertEqual(list(self.folder.iterdir()), [])
+        self.assert_private_key(webserver.ping_key())
+
+    def test_a_key_made_by_another_start_meanwhile_is_kept(self):
+        # Two starts at once: the one that names the file second keeps the other one's key instead of replacing it.
+        theirs = b"cd" * 32
+
+        def other_start_won(src, dst):
+            Path(dst).write_bytes(theirs)
+            if os.name != "nt":
+                os.chmod(dst, 0o600)
+            raise FileExistsError(errno.EEXIST, "File exists")
+
+        with mock.patch.object(webserver.os, "link", other_start_won):
+            self.assertEqual(webserver.ping_key(), theirs)
+        self.assert_private_key(theirs)
 
     def test_without_a_key_no_porthole_is_believed_and_nothing_is_asked(self):
         self.folder.write_text("a file where the folder should be")
-
-        def no_connection():
-            raise AssertionError("asked a port without a key to check the answer with")
-
+        direct = mock.Mock()  # a raise here would be swallowed by _running_porthole's own `except Exception`
         self.assertIsNone(webserver.ping_key())
-        with mock.patch.object(app, "_direct", no_connection):
+        with mock.patch.object(app, "_direct", direct):
             self.assertIsNone(app._running_porthole(1))
-
+        direct.assert_not_called()  # it asked a port without a key to check the answer with
 
 if __name__ == "__main__":
     unittest.main()
