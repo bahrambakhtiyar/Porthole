@@ -38,6 +38,42 @@ export function zoomAt(view, factor, px, py, stage, content) {
   return clampView({ scale, x: px - (px - view.x) * k, y: py - (py - view.y) * k }, stage, content);
 }
 
+// Where a stage point falls on the picture, as fractions of its width and height (0 to 1 inside the picture).
+export function pictureSpot(view, px, py, content) {
+  return { u: ((px - view.x) / view.scale - content.x) / content.w, v: ((py - view.y) / view.scale - content.y) / content.h };
+}
+
+// The window changed shape (a phone turned round, the address bar shown or hidden): show the same part of a zoomed
+// picture, at the same zoom, axis by axis. The offsets alone would point at another part of it, since the picture's
+// place in the stage (`content`) changed.
+// - An edge of the picture the view touched stays at that edge of the stage, so a zoomed corner stays in view.
+// - An axis that fitted whole (it can't be panned) puts the spot last zoomed into (`focus`, picture fractions) in the
+//   middle: a corner tapped on an upright phone is still there once it is turned sideways.
+// - Otherwise the spot in the middle of the stage stays in the middle.
+export function keepPlace(view, oldStage, oldContent, stage, content, focus = null) {
+  if (!(oldContent.w > 0 && oldContent.h > 0 && view.scale > 0)) return clampView(view, stage, content);
+  const axis = (offset, oldStart, oldSize, oldStageSize, start, size, stageSize, focusAt) => {
+    const scaled = view.scale * oldSize;
+    const middle = (at) => stageSize / 2 - view.scale * (start + at * size);
+    if (scaled <= oldStageSize + 0.5) return middle(Number.isFinite(focusAt) ? Math.min(1, Math.max(0, focusAt)) : 0.5);
+    const near = (-offset / view.scale - oldStart) / oldSize; // the picture fraction at the stage's near edge
+    const far = ((oldStageSize - offset) / view.scale - oldStart) / oldSize;
+    const slack = 0.5 / scaled; // half a stage pixel
+    if (near <= slack && far < 1 - slack) return -view.scale * start;
+    if (far >= 1 - slack && near > slack) return stageSize - view.scale * (start + size);
+    return middle((near + far) / 2);
+  };
+  return clampView(
+    {
+      scale: view.scale,
+      x: axis(view.x, oldContent.x, oldContent.w, oldStage.w, content.x, content.w, stage.w, focus && focus.u),
+      y: axis(view.y, oldContent.y, oldContent.h, oldStage.h, content.y, content.h, stage.h, focus && focus.v),
+    },
+    stage,
+    content,
+  );
+}
+
 export function panBy(view, dx, dy, stage, content) {
   return clampView({ scale: view.scale, x: view.x + dx, y: view.y + dy }, stage, content);
 }

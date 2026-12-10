@@ -110,6 +110,17 @@ async function tap(page, id) {
   await page.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
 }
 
+// A finger tap at a point, drifting `drift` px sideways before it lifts, as real taps do.
+async function fingerTap(page, point, drift = 0) {
+  await page.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+  if (drift) {
+    await sleep(16);
+    await page.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: point.x + drift, y: point.y }] });
+  }
+  await sleep(16);
+  await page.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+}
+
 async function waitForCorner(page, test, what, id = 'video') {
   const deadline = Date.now() + 15000;
   let blue = -1;
@@ -721,8 +732,86 @@ async function main() {
     await viewer1.waitFor(actualPressed, 'a tap on the shown bar to press 1:1', 3000);
     await tap(viewer1, 'actual');
     await viewer1.waitFor(`!(${actualPressed})`, 'a second tap on 1:1 to fit again', 3000);
-    await viewer1.send('Emulation.setTouchEmulationEnabled', { enabled: false });
     log('  the idle bar is hidden; the tap that brings it back presses nothing, the next one does');
+
+    // Double tap: fingers drift a few pixels while they tap, and the second tap lands near the first, not on it.
+    const spot = await viewer1.eval(`(() => {
+      const box = document.getElementById('video').getBoundingClientRect();
+      return { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height * 0.4) };
+    })()`);
+    const zoomIs = (scale) => `document.getElementById('video').style.transform.includes('scale(${scale})')`;
+    await sleep(400); // the 1:1 taps above are not the first tap of a double tap
+    await fingerTap(viewer1, spot, 4);
+    await sleep(40);
+    await fingerTap(viewer1, { x: spot.x + 30, y: spot.y }, 4);
+    await viewer1.waitFor(zoomIs(2.5), 'a double tap with a little drift to zoom in', 3000);
+    await sleep(400);
+    await fingerTap(viewer1, spot, 3);
+    await sleep(40);
+    await fingerTap(viewer1, spot, -3);
+    await viewer1.waitFor(zoomIs(1), 'a second double tap to fit again', 3000);
+    // A drag is not a tap: a drag and then one tap don't zoom.
+    await sleep(400);
+    await fingerTap(viewer1, spot, 20);
+    await sleep(40);
+    await fingerTap(viewer1, spot);
+    await sleep(500);
+    check((await viewOf(viewer1)).scale === 1, 'a drag followed by one tap zoomed in');
+
+    // Turning the phone keeps a zoomed view's place (refit and keepPlace): the middle of a zoomed view stays in the
+    // middle, and a corner double-tapped on an upright phone is still in view once it is turned sideways.
+    const seenOf = (page) =>
+      page.eval(`(() => {
+        const v = document.getElementById('video');
+        const s = document.getElementById('stage').getBoundingClientRect();
+        const m = /translate\\((-?[\\d.e-]+)px, (-?[\\d.e-]+)px\\) scale\\(([\\d.e-]+)\\)/.exec(v.style.transform);
+        const [x, y, k] = m ? m.slice(1).map(Number) : [0, 0, 1];
+        const f = Math.min(s.width / v.videoWidth, s.height / v.videoHeight);
+        const w = v.videoWidth * f, h = v.videoHeight * f, cx = (s.width - w) / 2, cy = (s.height - h) / 2;
+        const at = (px, py) => [((px - x) / k - cx) / w, ((py - y) / k - cy) / h];
+        const [x0, y0] = at(0, 0), [x1, y1] = at(s.width, s.height), [u, mid] = at(s.width / 2, s.height / 2);
+        return { k, x0, y0, x1, y1, u, v: mid, left: s.left + cx, top: s.top + cy, w, h };
+      })()`);
+    const turnTo = async (width, height) => {
+      await viewer1.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+      await sleep(300);
+    };
+    await turnTo(390, 844);
+    for (let i = 0; i < 4; i += 1) await press(viewer1, 'Plus', SHIFT);
+    await press(viewer1, 'ArrowRight');
+    await press(viewer1, 'ArrowRight');
+    const uprightView = await seenOf(viewer1);
+    await turnTo(844, 390);
+    const turnedView = await seenOf(viewer1);
+    check(
+      uprightView.k > 1.5 && Math.abs(turnedView.u - uprightView.u) < 0.01 && Math.abs(turnedView.v - uprightView.v) < 0.01,
+      `turning the phone moved the middle of the zoomed view: ${JSON.stringify(uprightView)} -> ${JSON.stringify(turnedView)}`,
+    );
+    for (let i = 0; i < 4; i += 1) await press(viewer1, 'Minus');
+    await viewer1.waitFor(`document.getElementById('fit').hidden`, 'viewer 1 back at fit after the turn', 3000);
+    await turnTo(390, 844);
+    const fitView = await seenOf(viewer1);
+    const corner = { x: Math.round(fitView.left + fitView.w * 0.95), y: Math.round(fitView.top + fitView.h * 0.95) };
+    await sleep(400);
+    await fingerTap(viewer1, corner);
+    await sleep(40);
+    await fingerTap(viewer1, corner);
+    await viewer1.waitFor(zoomIs(2.5), 'a double tap near the bottom-right corner to zoom in', 3000);
+    await turnTo(844, 390);
+    const cornerView = await seenOf(viewer1);
+    check(
+      cornerView.x0 <= 0.95 && cornerView.x1 >= 0.95 && cornerView.y0 <= 0.95 && cornerView.y1 >= 0.95,
+      `the double-tapped corner left the screen when the phone turned: ${JSON.stringify(cornerView)}`,
+    );
+    await sleep(400);
+    await fingerTap(viewer1, { x: 422, y: 195 });
+    await sleep(40);
+    await fingerTap(viewer1, { x: 422, y: 195 });
+    await viewer1.waitFor(zoomIs(1), 'a double tap to fit again after the turn', 3000);
+    await viewer1.send('Emulation.clearDeviceMetricsOverride');
+    await viewer1.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    log('  a double tap zooms in and out though each finger drifts 3-4 px and the taps are 30 px apart; a drag is no tap');
+    log(`  turning the phone keeps the middle of a zoomed view (${uprightView.u.toFixed(3)}, ${uprightView.v.toFixed(3)}) and a double-tapped corner in view`);
 
     // Pause: viewers see the Paused card, their video keeps playing; Resume brings the picture back.
     const before = await waitForCorner(viewer1, (blue) => blue > 42, 'the test picture');

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { MAX_ZOOM, KEY_ZOOM, contentRect, clampView, zoomAt, panBy, actualSizeScale, viewForKey } from '../../web/zoom.js';
+import { MAX_ZOOM, KEY_ZOOM, contentRect, clampView, zoomAt, panBy, keepPlace, pictureSpot, actualSizeScale, viewForKey } from '../../web/zoom.js';
 
 const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 0.01, `${msg}: ${a} != ${b}`);
 const stage = { w: 1000, h: 500 };
@@ -112,4 +112,76 @@ test('at fit the arrow keys are left alone, and so is every other key', () => {
   for (const key of ['Tab', 'Enter', ' ', 'a', 'Escape', 'Home', 'PageDown']) {
     assert.equal(viewForKey(key, { scale: 2, x: -500, y: -250 }, stage, content), null, key);
   }
+});
+
+// The part of the picture (0 to 1 across and down) that a view shows on the stage.
+function shown(view, stageSize, rect) {
+  const at = (px, py) => [((px - view.x) / view.scale - rect.x) / rect.w, ((py - view.y) / view.scale - rect.y) / rect.h];
+  const [x0, y0] = at(0, 0);
+  const [x1, y1] = at(stageSize.w, stageSize.h);
+  return { x0, y0, x1, y1 };
+}
+
+const portrait = { w: 390, h: 844 };
+const landscape = { w: 844, h: 390 };
+const upright = contentRect(portrait.w, portrait.h, 1920, 1080);
+const sideways = contentRect(landscape.w, landscape.h, 1920, 1080);
+const inView = (spot, seen) => spot.u >= seen.x0 && spot.u <= seen.x1 && spot.v >= seen.y0 && spot.v <= seen.y1;
+
+test('turning a phone round keeps the middle of a zoomed view in the middle', () => {
+  // Zoomed in the middle with + four times, no panning.
+  let view = clampView({ scale: 1, x: 0, y: 0 }, portrait, upright);
+  for (let i = 0; i < 4; i += 1) view = viewForKey('+', view, portrait, upright);
+  const focus = pictureSpot(view, portrait.w / 2, portrait.h / 2, upright);
+  const turned = keepPlace(view, portrait, upright, landscape, sideways, focus);
+  const seen = shown(turned, landscape, sideways);
+  near((seen.x0 + seen.x1) / 2, 0.5, 'middle across');
+  near((seen.y0 + seen.y1) / 2, 0.5, 'middle down');
+  assert.equal(turned.scale, view.scale);
+});
+
+test('a corner double-tapped on an upright phone is still in view once it is turned, and back again', () => {
+  for (const corner of [
+    { u: 0.97, v: 0.97 },
+    { u: 0.03, v: 0.03 },
+    { u: 0.03, v: 0.97 },
+    { u: 0.97, v: 0.03 },
+  ]) {
+    const px = upright.x + corner.u * upright.w;
+    const py = upright.y + corner.v * upright.h;
+    const fit = clampView({ scale: 1, x: 0, y: 0 }, portrait, upright);
+    const focus = pictureSpot(fit, px, py, upright);
+    const zoomed = zoomAt(fit, 2.5, px, py, portrait, upright);
+    assert.ok(inView(corner, shown(zoomed, portrait, upright)), `upright ${JSON.stringify(corner)}`);
+    const turned = keepPlace(zoomed, portrait, upright, landscape, sideways, focus);
+    assert.ok(inView(corner, shown(turned, landscape, sideways)), `sideways ${JSON.stringify(corner)}`);
+    const back = keepPlace(turned, landscape, sideways, portrait, upright, focus);
+    assert.ok(inView(corner, shown(back, portrait, upright)), `upright again ${JSON.stringify(corner)}`);
+  }
+});
+
+test('a zoomed edge stays at its edge when the window changes shape', () => {
+  // Sideways, 5x at the bottom right: both edges touched.
+  const px = sideways.x + sideways.w;
+  const py = sideways.y + sideways.h;
+  const zoomed = zoomAt(clampView({ scale: 1, x: 0, y: 0 }, landscape, sideways), 5, px, py, landscape, sideways);
+  const seen = shown(zoomed, landscape, sideways);
+  near(seen.x1, 1, 'right edge before');
+  near(seen.y1, 1, 'bottom edge before');
+  const taller = { w: 844, h: 320 }; // the address bar shown
+  const after = shown(keepPlace(zoomed, landscape, sideways, taller, contentRect(844, 320, 1920, 1080)), taller, contentRect(844, 320, 1920, 1080));
+  near(after.x1, 1, 'right edge after');
+  near(after.y1, 1, 'bottom edge after');
+});
+
+test('an axis that fitted and has no zoom spot keeps the middle', () => {
+  const view = clampView({ scale: 2, x: -200, y: 0 }, portrait, upright);
+  const seen = shown(keepPlace(view, portrait, upright, landscape, sideways), landscape, sideways);
+  near((seen.y0 + seen.y1) / 2, 0.5, 'middle down');
+});
+
+test('keepPlace with nothing to measure only keeps the view inside the picture', () => {
+  const view = { scale: 2, x: -50, y: -40 };
+  const empty = { x: 0, y: 0, w: 0, h: 0 };
+  assert.deepEqual(keepPlace(view, { w: 0, h: 0 }, empty, stage, content), clampView(view, stage, content));
 });
