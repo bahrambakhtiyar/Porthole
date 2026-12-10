@@ -221,6 +221,9 @@ const framesShown = (page, ms) =>
     video.requestVideoFrameCallback(count);
     setTimeout(() => resolve(frames), ${ms});
   })`);
+// A picture still playing shows at least this many frames in 2 s: a stopped one shows none, an idle machine about 55
+// and one busy with other work as few as a dozen.
+const PLAYING_FRAMES = 3;
 
 // Ends Porthole at once, as a crash would: its pages hear no "ended". Windows stops the process tree, which also
 // reaches the real Python behind a launcher.
@@ -592,7 +595,7 @@ async function main() {
     const encoding = await sharer.eval(`${NEWEST_VIDEO_SENDER}.getParameters().encodings[0].active`);
     check(encoding === true, 'the encoding was left off after the key frame');
     const shown = await framesShown(viewer1, 2000);
-    check(shown >= 10, `viewer 1 showed ${shown} frames in the 2 s after the key frame`);
+    check(shown >= PLAYING_FRAMES, `viewer 1 showed ${shown} frames in the 2 s after the key frame`);
     check((await sentVideo(sharer)).frames > sentAfter.frames, 'the sharer stopped encoding after the key frame');
     log(`  back after a drop, a key frame within ${keyFrameMs} ms; viewer 1 keeps playing (${shown} frames in 2 s)`);
     // Where the key frame comes from turning the encoding off and on, and turning it back on is refused, the next 2 s
@@ -602,28 +605,38 @@ async function main() {
         const sender = ${NEWEST_VIDEO_SENDER};
         const set = sender.setParameters.bind(sender);
         let turnedOff = false;
-        window.leftOff = false;
+        window.refused = null;
+        window.backOnAt = 0;
         sender.setParameters = (params) => {
           const active = params.encodings[0].active;
-          if (turnedOff && active && !window.leftOff) {
-            window.leftOff = true; // turning it back on, refused once
+          if (!active) {
+            turnedOff = true;
+          } else if (turnedOff && !window.refused) {
+            // Turning it back on, refused once. Whether it is off is read now: the next 2 s check may turn it on at
+            // any moment after this.
+            window.refused = { at: Date.now(), off: sender.getParameters().encodings[0].active === false };
             return Promise.reject(new DOMException('refused', 'OperationError'));
           }
-          if (!active) turnedOff = true;
-          return set(params);
+          const done = set(params);
+          if (active && window.refused) {
+            done.then(() => {
+              window.backOnAt = window.backOnAt || Date.now();
+            }, () => {});
+          }
+          return done;
         };
         window.stopRefusing = () => delete sender.setParameters;
         return true;
       })()`);
       await sharer.eval(DROP_AND_BACK);
-      await sharer.waitFor(`window.leftOff`, 'turning the encoding back on to be refused', 3000);
-      check((await sharer.eval(`${NEWEST_VIDEO_SENDER}.getParameters().encodings[0].active`)) === false, 'the encoding was not left off');
-      const leftOffAt = Date.now();
-      await sharer.waitFor(`${NEWEST_VIDEO_SENDER}.getParameters().encodings[0].active`, 'the next check to turn the encoding back on', 5000);
-      const onMs = Date.now() - leftOffAt;
+      const refused = await sharer.waitFor(`window.refused`, 'turning the encoding back on to be refused', 3000);
+      check(refused.off, 'the encoding was not left off by the refused change');
+      const backOnAt = await sharer.waitFor(`window.backOnAt`, 'the next check to turn the encoding back on', 5000);
+      const onMs = backOnAt - refused.at;
+      check((await sharer.eval(`${NEWEST_VIDEO_SENDER}.getParameters().encodings[0].active`)) === true, 'the encoding is not on');
       await sharer.eval(`window.stopRefusing()`);
       const shownAgain = await framesShown(viewer1, 2000);
-      check(shownAgain >= 10, `viewer 1 showed ${shownAgain} frames in the 2 s after the encoding was turned back on`);
+      check(shownAgain >= PLAYING_FRAMES, `viewer 1 showed ${shownAgain} frames in the 2 s after the encoding was turned back on`);
       log(`  left off by a refused change, the encoding is back on ${onMs} ms later; viewer 1 plays (${shownAgain} frames in 2 s)`);
     }
 
