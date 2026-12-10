@@ -403,23 +403,28 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(lines[0], "retry: 1000")  # see test_the_browser_reconnects_a_dropped_stream_within_the_keep
         hello = json.loads(lines[2].removeprefix("data: "))
         self.assertEqual(lines[1], f"id: {hello['id']}")
-        # The sharer page's stream carries no id: a sharer page never takes over a viewer's row.
+        # The sharer page's stream carries no id (a sharer page never takes over a viewer's row) and no retry line.
         sharer = self.raw_event(self.open_events("sharer"))
-        self.assertEqual(sharer[0], "retry: 1000")
-        self.assertTrue(sharer[1].startswith("data: "))
-        self.assertEqual(len(sharer), 2, sharer)
+        self.assertTrue(sharer[0].startswith("data: "))
+        self.assertEqual(len(sharer), 1, sharer)
 
-    def test_the_browser_reconnects_a_dropped_stream_within_the_keep(self):
+    def test_the_browser_reconnects_a_dropped_viewer_stream_within_the_keep(self):
         # Browsers wait 3 s (Firefox 5 s) before reconnecting a dropped stream by themselves; a closed viewer's row
-        # waits 2 s. Each stream starts with a retry line of its own, which joins the first event instead of being
+        # waits 2 s. A viewer stream starts with a retry line of its own, which joins the first event instead of being
         # an empty event of its own.
         self.assertEqual(webserver.RECONNECT_MS, 1000)
         self.assertLess(webserver.RECONNECT_MS / 1000, KEEP_SECONDS)
         self.start()
-        for role in ("viewer", "sharer"):
-            resp = self.open_events(role, client=self.TOKEN) if role == "viewer" else self.open_events(role)
-            self.assertEqual(resp.fp.readline().decode(), "retry: 1000\n", role)
-            self.assertNotEqual(resp.fp.readline().decode(), "\n", role)
+        viewer = self.open_events("viewer", client=self.TOKEN)
+        self.assertEqual(viewer.fp.readline().decode(), "retry: 1000\n")
+        self.assertNotEqual(viewer.fp.readline().decode(), "\n")
+
+    def test_a_sharer_stream_keeps_the_browser_s_own_reconnect_delay(self):
+        # A sharer page back after 1 s could beat the server's notice of its old stream (the loop sees a dead socket
+        # only after its next wait) and be refused with "sharing is running in another tab".
+        self.start()
+        sharer = self.open_events("sharer")
+        self.assertTrue(sharer.fp.readline().decode().startswith("data: "))
 
     def test_a_viewer_back_with_its_previous_id_keeps_its_row(self):
         self.start()
