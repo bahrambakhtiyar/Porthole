@@ -30,6 +30,9 @@ from .recorder import Recorder, RecorderError, folder_problem, open_folder
 MAX_BODY = 65536
 MAX_CHUNK = 16 * 1024 * 1024
 PING_SECONDS = 15  # keep-alive event on quiet streams; the pages reconnect after 40 s of silence
+# How long the browser waits before it reconnects a dropped viewer stream by itself (its own default is 3 s, Firefox's
+# 5 s). It must come back within hub.KEEP_SECONDS, while the closed viewer's row still waits for it.
+RECONNECT_MS = 1000
 ORPHAN_SECONDS = 10  # an open recording is closed when the page that made it isn't back within this time
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{8,64}")  # a sharer page's token (fullmatch: `$` would let a final "\n" through)
 # A device's key on the sharer page: its viewer token with the address it was allowed from ("token@address", an
@@ -881,6 +884,13 @@ def make_server(
                 # Inside the try: out of file handles, this fails, and the peer must still be removed.
                 selector = selectors.DefaultSelector()
                 self.start_stream()
+                if role == "viewer":
+                    # A line of its own, with no blank line after it: the browser applies it at once, and it joins the
+                    # first event's block instead of being an empty event (which would reset the browser's last event
+                    # id). Viewers only: a sharer's row isn't kept, and a sharer page back after 1 s can beat the
+                    # server's notice of its old stream and be told sharing is on in another tab.
+                    self.wfile.write(f"retry: {RECONNECT_MS}\n".encode())
+                    self.wfile.flush()
                 _tune_stream_socket(self.connection)
                 selector.register(self.connection, selectors.EVENT_READ)
                 last_sent = time.monotonic()

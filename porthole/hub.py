@@ -367,7 +367,9 @@ class Hub:
         only from the address it connected from (see _row_to_take_over)."""
         with self._lock:
             sender = self._peers.get(from_id)
-            if sender is None:
+            # A closed viewer's stream is gone, even if its page hasn't noticed (a connection that died without a
+            # reset): "unknown peer" makes the page open a new stream now, in time to take its row back.
+            if sender is None or sender.closed:
                 raise HubError(404, "unknown peer")
             if sender.role == "viewer" and client_ip is not None and client_ip != sender.client_ip:
                 raise HubError(403, "not from this device")

@@ -17,7 +17,7 @@ from pathlib import Path
 from porthole import app as share
 import tempfile
 
-from porthole.hub import MAX_VIEWERS_PER_ADDRESS as MAX_TABS, Hub
+from porthole.hub import KEEP_SECONDS, MAX_VIEWERS_PER_ADDRESS as MAX_TABS, Hub
 from porthole.recorder import Recorder
 from unittest import mock
 
@@ -399,11 +399,32 @@ class ServerTest(unittest.TestCase):
         # EventSource keeps the last event id and sends it as Last-Event-ID when it reconnects by itself.
         self.start()
         lines = self.raw_event(self.open_events("viewer", client=self.TOKEN))
-        self.assertEqual(len(lines), 2, lines)
-        hello = json.loads(lines[1].removeprefix("data: "))
-        self.assertEqual(lines[0], f"id: {hello['id']}")
-        # The sharer page's stream carries no id: a sharer page never takes over a viewer's row.
-        self.assertTrue(self.raw_event(self.open_events("sharer"))[0].startswith("data: "))
+        self.assertEqual(len(lines), 3, lines)
+        self.assertEqual(lines[0], "retry: 1000")  # see test_the_browser_reconnects_a_dropped_stream_within_the_keep
+        hello = json.loads(lines[2].removeprefix("data: "))
+        self.assertEqual(lines[1], f"id: {hello['id']}")
+        # The sharer page's stream carries no id (a sharer page never takes over a viewer's row) and no retry line.
+        sharer = self.raw_event(self.open_events("sharer"))
+        self.assertTrue(sharer[0].startswith("data: "))
+        self.assertEqual(len(sharer), 1, sharer)
+
+    def test_the_browser_reconnects_a_dropped_viewer_stream_within_the_keep(self):
+        # Browsers wait 3 s (Firefox 5 s) before reconnecting a dropped stream by themselves; a closed viewer's row
+        # waits 2 s. A viewer stream starts with a retry line of its own, which joins the first event instead of being
+        # an empty event of its own.
+        self.assertEqual(webserver.RECONNECT_MS, 1000)
+        self.assertLess(webserver.RECONNECT_MS / 1000, KEEP_SECONDS)
+        self.start()
+        viewer = self.open_events("viewer", client=self.TOKEN)
+        self.assertEqual(viewer.fp.readline().decode(), "retry: 1000\n")
+        self.assertNotEqual(viewer.fp.readline().decode(), "\n")
+
+    def test_a_sharer_stream_keeps_the_browser_s_own_reconnect_delay(self):
+        # A sharer page back after 1 s could beat the server's notice of its old stream (the loop sees a dead socket
+        # only after its next wait) and be refused with "sharing is running in another tab".
+        self.start()
+        sharer = self.open_events("sharer")
+        self.assertTrue(sharer.fp.readline().decode().startswith("data: "))
 
     def test_a_viewer_back_with_its_previous_id_keeps_its_row(self):
         self.start()
@@ -698,7 +719,8 @@ class ServerTest(unittest.TestCase):
 
     def test_status_api(self):
         self.start()
-        self.open_events("sharer")
+        sharer = self.open_events("sharer")  # kept open: a dropped response closes its stream, and the sharer leaves
+        self.read_event(sharer)
         body = json.dumps({"sharing": True})
         self.assertEqual(self.request("POST", "/api/status", body=body)[0].status, 403)
         self.assertEqual(self.request("POST", "/api/status", body=body, headers={"Origin": "http://evil.example"})[0].status, 403)
@@ -1439,7 +1461,8 @@ class ServerTest(unittest.TestCase):
         self.start()
         viewer = self.open_events("viewer")
         vid = self.read_event(viewer)["id"]
-        self.open_events("sharer")
+        sharer = self.open_events("sharer")  # kept open, as above
+        self.read_event(sharer)
         resp, _ = self.signal(vid, {"to": "sharer", "type": []})
         self.assertEqual(resp.status, 400)
 
@@ -1524,7 +1547,7 @@ class ServerTest(unittest.TestCase):
         self.start()
         sharer = self.open_events("sharer")
         self.read_event(sharer)
-        self.open_events("viewer", client="Tok_en-12345")
+        _viewer = self.open_events("viewer", client="Tok_en-12345")  # kept open, as above
         self.assertEqual(self.read_event(sharer)["client"], "Tok_en-12345")
 
     def test_events_client_token_ending_in_a_newline_counts_as_none(self):
@@ -1533,7 +1556,7 @@ class ServerTest(unittest.TestCase):
         self.start()
         sharer = self.open_events("sharer")
         sharer_id = self.read_event(sharer)["id"]
-        self.open_events("viewer", client="abcdefgh%0A")
+        _viewer = self.open_events("viewer", client="abcdefgh%0A")  # kept open, as above
         joined = self.read_event(sharer)
         self.assertEqual(joined["client"], "")
         # The page then knows it by its id, which Porthole keeps.

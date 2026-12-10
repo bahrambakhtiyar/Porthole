@@ -784,6 +784,22 @@ class ReconnectTest(unittest.TestCase):
         self.assertEqual(new.code, old.code)
         self.assertEqual(self.hub.viewers(), [{"id": new.id, "device": "iPhone"}])
 
+    def test_a_closed_row_refuses_messages_so_its_page_reconnects_in_time(self):
+        # A connection that died without a reset: the server closed the stream, but the page still thinks it is open
+        # and posts from its old id. "unknown peer" makes it open a new stream now, while its row still waits.
+        old = self.viewer()
+        self.drain(self.sharer)
+        self.hub.disconnect(old.id)
+        with self.assertRaises(HubError) as caught:
+            self.hub.send(old.id, {"to": "sharer", "type": "ready"}, client_ip=PHONE)
+        self.assertEqual((caught.exception.status, caught.exception.reason), (404, "unknown peer"))
+        self.assertEqual(self.drain(self.sharer), [])  # nothing reached the sharer
+        new = self.viewer(previous=old.id)
+        joined = self.drain(self.sharer)
+        self.assertEqual([(m["type"], m.get("replaces")) for m in joined], [("viewer-joined", old.id)])
+        self.hub.send(new.id, {"to": "sharer", "type": "ready"}, client_ip=PHONE)
+        self.assertEqual([m["type"] for m in self.drain(self.sharer)], ["ready"])
+
     def test_a_closed_row_is_dropped_after_the_wait(self):
         self.hub = Hub(room="room1", join_limit=100, keep_seconds=0.1)
         self.sharer = self.hub.connect("sharer", "127.0.0.1", "127.0.0.1", "Linux PC")
