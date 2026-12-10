@@ -268,8 +268,8 @@ export function newPickGuard() {
 
 // ---------- the encoder ----------
 
-// Each sender's parameter changes, one at a time. A change reads the parameters and sets them, and a setParameters
-// whose parameters were read before another change landed is refused (InvalidModificationError). `queue(sender,
+// Each sender's parameter changes, one at a time. A change reads the parameters and sets them, and Chrome can refuse
+// a setParameters started while another is still under way (InvalidStateError in Chrome 158). `queue(sender,
 // change)` runs `change()` once that sender's earlier changes have ended (whether or not they failed) and returns
 // its promise.
 export function newParamQueue() {

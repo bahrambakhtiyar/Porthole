@@ -6,7 +6,8 @@
 // mode (a moving test picture instead of the screen) and viewer pages, and checks:
 //   (a) the theme switch sets data-theme, and a viewer gets moving video (a pause from outside offers Tap to play); a
 //       connection back after a drop gets a key frame at once, and the viewer keeps playing (also when turning the
-//       encoding back on is refused: the next 2 s check turns it on),
+//       encoding back on is refused: the next 2 s check turns it on); a Smooth motion change made meanwhile waits for
+//       the key frame's change (never two setParameters at once),
 //   (b) with Ask on, a new viewer waits with a code until Allow; Deny all sends the others away,
 //   (c) a 3 s recording ends up as a file with something in it,
 //   (d) the viewer's idle button bar is hidden (not faded) and a finger tap brings it back without
@@ -598,6 +599,60 @@ async function main() {
     check(shown >= PLAYING_FRAMES, `viewer 1 showed ${shown} frames in the 2 s after the key frame`);
     check((await sentVideo(sharer)).frames > sentAfter.frames, 'the sharer stopped encoding after the key frame');
     log(`  back after a drop, a key frame within ${keyFrameMs} ms; viewer 1 keeps playing (${shown} frames in 2 s)`);
+    // A quality change made while the key frame's change is under way (here the Smooth motion switch, which applies
+    // every viewer's level again) waits its turn: Chrome can refuse a setParameters started while another is still
+    // under way. Counted at the sender, so the result is the same on every run.
+    await sharer.eval(`(() => {
+      const sender = ${NEWEST_VIDEO_SENDER};
+      const set = sender.setParameters.bind(sender);
+      const calls = (window.setCalls = { started: 0, inFlight: 0, most: 0, refused: [] });
+      sender.setParameters = (params) => {
+        calls.started += 1;
+        calls.inFlight += 1;
+        calls.most = Math.max(calls.most, calls.inFlight);
+        return set(params)
+          .catch((error) => {
+            calls.refused.push(error.name);
+            throw error;
+          })
+          .finally(() => {
+            calls.inFlight -= 1;
+          });
+      };
+      window.stopCounting = () => delete sender.setParameters;
+      return true;
+    })()`);
+    const smoothWas = await sharer.eval(`document.getElementById('smooth').checked`);
+    // The encoding's state once the changes have ended: on, at one of the quality levels, with Smooth motion's preference.
+    const encoderState = () =>
+      sharer.eval(`(async () => {
+        const { LEVELS } = await import('/static/quality.js');
+        const params = ${NEWEST_VIDEO_SENDER}.getParameters();
+        const { active, maxBitrate, scaleResolutionDownBy } = params.encodings[0];
+        const level = LEVELS.some((l) => l.maxBitrate === maxBitrate && l.scale === scaleResolutionDownBy);
+        const smooth = document.getElementById('smooth').checked;
+        const preference = params.degradationPreference === (smooth ? 'maintain-framerate' : 'maintain-resolution');
+        return { active, level, preference, maxBitrate, degradationPreference: params.degradationPreference, ...window.setCalls };
+      })()`);
+    // Off and on for the key frame, then the level and its preference: four changes.
+    await sharer.eval(`(() => {
+      ${DROP_AND_BACK};
+      document.getElementById('smooth').click();
+      return true;
+    })()`);
+    await sharer.waitFor(`window.setCalls.started >= 4 && window.setCalls.inFlight === 0`, 'the parameter changes to end', 5000);
+    let state = await encoderState();
+    check(state.most === 1, `${state.most} setParameters calls were under way at once (${JSON.stringify(state)})`);
+    check(state.refused.length === 0, `setParameters was refused: ${state.refused.join(', ')}`);
+    check(state.active && state.level && state.preference, `the encoding after Smooth motion during a key frame: ${JSON.stringify(state)}`);
+    await sharer.click('smooth'); // back as it was
+    await sharer.waitFor(`window.setCalls.started >= 6 && window.setCalls.inFlight === 0`, 'the parameter changes to end', 5000);
+    state = await encoderState();
+    await sharer.eval(`window.stopCounting()`);
+    check(state.most === 1 && state.refused.length === 0, `Smooth motion switched back: ${JSON.stringify(state)}`);
+    check(state.active && state.level && state.preference, `the encoding after Smooth motion switched back: ${JSON.stringify(state)}`);
+    check((await sharer.eval(`document.getElementById('smooth').checked`)) === smoothWas, 'Smooth motion was not switched back');
+    log(`  Smooth motion switched during the key frame's change waits its turn (${state.started} changes, one at a time)`);
     // Where the key frame comes from turning the encoding off and on, and turning it back on is refused, the next 2 s
     // check turns it on with the quality level: the picture must not stay stopped.
     if (await sharer.eval(`typeof ${NEWEST_VIDEO_SENDER}.generateKeyFrame !== 'function'`)) {

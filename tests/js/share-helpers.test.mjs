@@ -389,9 +389,9 @@ test('ending tracks never throws', () => {
 
 // ---------- the encoder ----------
 
-// A video sender as Chrome's behaves: setParameters takes a moment, refuses parameters read before the last change
-// landed (InvalidModificationError) and a second change while one is under way. `refuse` lists the setParameters
-// calls (0, 1, ...) to refuse anyway.
+// A video sender as Chrome's behaves: setParameters takes a moment, and refuses a second change while one is under
+// way and parameters read before the last change landed (InvalidStateError in Chrome 158). `refuse` lists the
+// setParameters calls (0, 1, ...) to refuse anyway.
 function fakeSender({ refuse = [], generateKeyFrame } = {}) {
   const sender = {
     encoding: { active: true, maxBitrate: 8_000_000, scaleResolutionDownBy: 1 },
@@ -406,7 +406,7 @@ function fakeSender({ refuse = [], generateKeyFrame } = {}) {
       this.calls.push({ ...params.encodings[0] });
       if (refuse.includes(call)) throw new Error('refused');
       if (this.busy) throw new Error('InvalidStateError');
-      if (params.transactionId !== String(this.version)) throw new Error('InvalidModificationError');
+      if (params.transactionId !== String(this.version)) throw new Error('InvalidStateError');
       this.busy = true;
       await new Promise((resolve) => setTimeout(resolve, 5));
       this.encoding = { ...params.encodings[0] };
