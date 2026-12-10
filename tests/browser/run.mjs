@@ -4,7 +4,10 @@
 //
 // Starts Porthole on a free port with a temporary recordings folder, opens the sharer page in test
 // mode (a moving test picture instead of the screen) and viewer pages, and checks:
-//   (a) the theme switch sets data-theme, and a viewer gets moving video (a pause from outside offers Tap to play),
+//   (a) the theme switch sets data-theme, and a viewer gets moving video (a pause from outside offers Tap to play); a
+//       connection back after a drop gets a key frame at once, and the viewer keeps playing (also when turning the
+//       encoding back on is refused: the next 2 s check turns it on); a Smooth motion change made meanwhile waits for
+//       the key frame's change (never two setParameters at once),
 //   (b) with Ask on, a new viewer waits with a code until Allow; Deny all sends the others away,
 //   (c) a 3 s recording ends up as a file with something in it,
 //   (d) the viewer's idle button bar is hidden (not faded) and a finger tap brings it back without
@@ -170,6 +173,58 @@ const RECORD_NOTIFY_ASKS = `(() => {
   };
 })();`;
 const recordNotifyAsks = (page) => page.send('Page.addScriptToEvaluateOnNewDocument', { source: RECORD_NOTIFY_ASKS });
+
+// Keeps every connection the page makes (window.peers), before its own scripts run, so the sharer's own stats can be
+// read and a connection's drop told to the page.
+const RECORD_PEERS = `(() => {
+  window.peers = [];
+  window.RTCPeerConnection = class extends window.RTCPeerConnection {
+    constructor(...args) {
+      super(...args);
+      window.peers.push(this);
+    }
+  };
+})();`;
+const recordPeers = (page) => page.send('Page.addScriptToEvaluateOnNewDocument', { source: RECORD_PEERS });
+const NEWEST_PEER = `window.peers.filter((pc) => pc.connectionState === 'connected').pop()`;
+const NEWEST_VIDEO_SENDER = `${NEWEST_PEER}.getSenders().find((s) => s.track && s.track.kind === 'video')`;
+
+// Tells the page's handler that its newest working connection dropped and came back (disconnected, then connected):
+// this machine's own network can't be cut.
+const DROP_AND_BACK = `(() => {
+  const pc = ${NEWEST_PEER};
+  for (const state of ['disconnected', 'connected']) {
+    Object.defineProperty(pc, 'connectionState', { value: state, configurable: true });
+    pc.dispatchEvent(new Event('connectionstatechange'));
+  }
+  delete pc.connectionState;
+  return true;
+})()`;
+
+// The newest working connection's outbound video stats: key frames and frames encoded so far.
+const sentVideo = (page) =>
+  page.eval(`(async () => {
+    for (const report of (await ${NEWEST_PEER}.getStats()).values()) {
+      if (report.type === 'outbound-rtp' && report.kind === 'video') return { keyFrames: report.keyFramesEncoded, frames: report.framesEncoded };
+    }
+    return null;
+  })()`);
+
+// The frames the viewer's picture shows in `ms`.
+const framesShown = (page, ms) =>
+  page.eval(`new Promise((resolve) => {
+    const video = document.getElementById('video');
+    let frames = 0;
+    const count = () => {
+      frames += 1;
+      video.requestVideoFrameCallback(count);
+    };
+    video.requestVideoFrameCallback(count);
+    setTimeout(() => resolve(frames), ${ms});
+  })`);
+// A picture still playing shows at least this many frames in 2 s: a stopped one shows none, an idle machine about 55
+// and one busy with other work as few as a dozen.
+const PLAYING_FRAMES = 3;
 
 // Ends Porthole at once, as a crash would: its pages hear no "ended". Windows stops the process tree, which also
 // reaches the real Python behind a launcher.
@@ -453,6 +508,7 @@ async function main() {
       beforeLoad: async (page) => {
         await recordSaid(page);
         await recordNotifyAsks(page);
+        await recordPeers(page);
       },
     });
     await sharer.waitFor(`document.getElementById('link').textContent.startsWith('http')`, 'the viewer link');
@@ -519,6 +575,125 @@ async function main() {
     await viewer1.click('play');
     await viewer1.waitFor(`document.getElementById('overlay').hidden && !document.getElementById('video').paused`, 'the picture to play again', 5000);
     log('  a picture the browser paused offers Tap to play, which brings it back');
+    // Back after a drop (disconnected, then connected again), the sharer sends a key frame at once: the viewer's
+    // picture would otherwise look live but stay frozen until its browser asks for one, up to 3 s later.
+    let sentBefore = await sentVideo(sharer);
+    for (let i = 0; i < 10; i += 1) {
+      await sleep(1000); // a quiet second first: no key frame of the encoder's own to mistake for this one
+      const now = await sentVideo(sharer);
+      if (now.keyFrames === sentBefore.keyFrames) break;
+      sentBefore = now;
+    }
+    await sharer.eval(DROP_AND_BACK);
+    const backAt = Date.now();
+    let sentAfter = sentBefore;
+    while (sentAfter.keyFrames === sentBefore.keyFrames && Date.now() - backAt < 1500) {
+      await sleep(100);
+      sentAfter = await sentVideo(sharer);
+    }
+    const keyFrameMs = Date.now() - backAt;
+    check(sentAfter.keyFrames > sentBefore.keyFrames, `no key frame within ${keyFrameMs} ms of the link coming back (${sentBefore.keyFrames} key frames before, ${sentAfter.keyFrames} after)`);
+    const encoding = await sharer.eval(`${NEWEST_VIDEO_SENDER}.getParameters().encodings[0].active`);
+    check(encoding === true, 'the encoding was left off after the key frame');
+    const shown = await framesShown(viewer1, 2000);
+    check(shown >= PLAYING_FRAMES, `viewer 1 showed ${shown} frames in the 2 s after the key frame`);
+    check((await sentVideo(sharer)).frames > sentAfter.frames, 'the sharer stopped encoding after the key frame');
+    log(`  back after a drop, a key frame within ${keyFrameMs} ms; viewer 1 keeps playing (${shown} frames in 2 s)`);
+    // A quality change made while the key frame's change is under way (here the Smooth motion switch, which applies
+    // every viewer's level again) waits its turn: Chrome can refuse a setParameters started while another is still
+    // under way. Counted at the sender, so the result is the same on every run.
+    await sharer.eval(`(() => {
+      const sender = ${NEWEST_VIDEO_SENDER};
+      const set = sender.setParameters.bind(sender);
+      const calls = (window.setCalls = { started: 0, inFlight: 0, most: 0, refused: [] });
+      sender.setParameters = (params) => {
+        calls.started += 1;
+        calls.inFlight += 1;
+        calls.most = Math.max(calls.most, calls.inFlight);
+        return set(params)
+          .catch((error) => {
+            calls.refused.push(error.name);
+            throw error;
+          })
+          .finally(() => {
+            calls.inFlight -= 1;
+          });
+      };
+      window.stopCounting = () => delete sender.setParameters;
+      return true;
+    })()`);
+    const smoothWas = await sharer.eval(`document.getElementById('smooth').checked`);
+    // The encoding's state once the changes have ended: on, at one of the quality levels, with Smooth motion's preference.
+    const encoderState = () =>
+      sharer.eval(`(async () => {
+        const { LEVELS } = await import('/static/quality.js');
+        const params = ${NEWEST_VIDEO_SENDER}.getParameters();
+        const { active, maxBitrate, scaleResolutionDownBy } = params.encodings[0];
+        const level = LEVELS.some((l) => l.maxBitrate === maxBitrate && l.scale === scaleResolutionDownBy);
+        const smooth = document.getElementById('smooth').checked;
+        const preference = params.degradationPreference === (smooth ? 'maintain-framerate' : 'maintain-resolution');
+        return { active, level, preference, maxBitrate, degradationPreference: params.degradationPreference, ...window.setCalls };
+      })()`);
+    // Off and on for the key frame, then the level and its preference: four changes.
+    await sharer.eval(`(() => {
+      ${DROP_AND_BACK};
+      document.getElementById('smooth').click();
+      return true;
+    })()`);
+    await sharer.waitFor(`window.setCalls.started >= 4 && window.setCalls.inFlight === 0`, 'the parameter changes to end', 5000);
+    let state = await encoderState();
+    check(state.most === 1, `${state.most} setParameters calls were under way at once (${JSON.stringify(state)})`);
+    check(state.refused.length === 0, `setParameters was refused: ${state.refused.join(', ')}`);
+    check(state.active && state.level && state.preference, `the encoding after Smooth motion during a key frame: ${JSON.stringify(state)}`);
+    await sharer.click('smooth'); // back as it was
+    await sharer.waitFor(`window.setCalls.started >= 6 && window.setCalls.inFlight === 0`, 'the parameter changes to end', 5000);
+    state = await encoderState();
+    await sharer.eval(`window.stopCounting()`);
+    check(state.most === 1 && state.refused.length === 0, `Smooth motion switched back: ${JSON.stringify(state)}`);
+    check(state.active && state.level && state.preference, `the encoding after Smooth motion switched back: ${JSON.stringify(state)}`);
+    check((await sharer.eval(`document.getElementById('smooth').checked`)) === smoothWas, 'Smooth motion was not switched back');
+    log(`  Smooth motion switched during the key frame's change waits its turn (${state.started} changes, one at a time)`);
+    // Where the key frame comes from turning the encoding off and on, and turning it back on is refused, the next 2 s
+    // check turns it on with the quality level: the picture must not stay stopped.
+    if (await sharer.eval(`typeof ${NEWEST_VIDEO_SENDER}.generateKeyFrame !== 'function'`)) {
+      await sharer.eval(`(() => {
+        const sender = ${NEWEST_VIDEO_SENDER};
+        const set = sender.setParameters.bind(sender);
+        let turnedOff = false;
+        window.refused = null;
+        window.backOnAt = 0;
+        sender.setParameters = (params) => {
+          const active = params.encodings[0].active;
+          if (!active) {
+            turnedOff = true;
+          } else if (turnedOff && !window.refused) {
+            // Turning it back on, refused once. Whether it is off is read now: the next 2 s check may turn it on at
+            // any moment after this.
+            window.refused = { at: Date.now(), off: sender.getParameters().encodings[0].active === false };
+            return Promise.reject(new DOMException('refused', 'OperationError'));
+          }
+          const done = set(params);
+          if (active && window.refused) {
+            done.then(() => {
+              window.backOnAt = window.backOnAt || Date.now();
+            }, () => {});
+          }
+          return done;
+        };
+        window.stopRefusing = () => delete sender.setParameters;
+        return true;
+      })()`);
+      await sharer.eval(DROP_AND_BACK);
+      const refused = await sharer.waitFor(`window.refused`, 'turning the encoding back on to be refused', 3000);
+      check(refused.off, 'the encoding was not left off by the refused change');
+      const backOnAt = await sharer.waitFor(`window.backOnAt`, 'the next check to turn the encoding back on', 5000);
+      const onMs = backOnAt - refused.at;
+      check((await sharer.eval(`${NEWEST_VIDEO_SENDER}.getParameters().encodings[0].active`)) === true, 'the encoding is not on');
+      await sharer.eval(`window.stopRefusing()`);
+      const shownAgain = await framesShown(viewer1, 2000);
+      check(shownAgain >= PLAYING_FRAMES, `viewer 1 showed ${shownAgain} frames in the 2 s after the encoding was turned back on`);
+      log(`  left off by a refused change, the encoding is back on ${onMs} ms later; viewer 1 plays (${shownAgain} frames in 2 s)`);
+    }
 
     // (b) Ask on: a new device waits, shows a code, and gets in after Allow.
     log('(b) ask, allow, deny all');

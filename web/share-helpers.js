@@ -266,6 +266,53 @@ export function newPickGuard() {
   };
 }
 
+// ---------- the encoder ----------
+
+// Each sender's parameter changes, one at a time. A change reads the parameters and sets them, and Chrome can refuse
+// a setParameters started while another is still under way (InvalidStateError in Chrome 158). `queue(sender,
+// change)` runs `change()` once that sender's earlier changes have ended (whether or not they failed) and returns
+// its promise.
+export function newParamQueue() {
+  const tails = new WeakMap();
+  return (sender, change) => {
+    const done = (tails.get(sender) || Promise.resolve()).then(change);
+    tails.set(sender, done.catch(() => {}));
+    return done;
+  };
+}
+
+// Makes the encoder send a key frame now. Back after a network drop, the viewer's picture stays frozen until the
+// next key frame, and its browser asks for one only every few seconds (3 s in Chrome). generateKeyFrame where the
+// browser has it; else the encoding is turned off and on again, which starts again with a key frame. Resolves false
+// when the encoding may have been left off (the next setParameters with `active: true` turns it back on). Never
+// throws.
+export async function keyFrameNow(sender) {
+  if (typeof sender.generateKeyFrame === 'function') {
+    try {
+      await sender.generateKeyFrame();
+      return true;
+    } catch {
+      // turn the encoding off and on instead
+    }
+  }
+  try {
+    const params = sender.getParameters();
+    if (!params.encodings || !params.encodings.length) return true;
+    params.encodings[0].active = false;
+    await sender.setParameters(params);
+  } catch {
+    return true; // nothing changed: a refused setParameters leaves the parameters as they were
+  }
+  try {
+    const params = sender.getParameters();
+    params.encodings[0].active = true;
+    await sender.setParameters(params);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // ---------- screen readers and keyboard focus ----------
 
 // Each device that starts waiting is announced once ("Android phone wants to watch. Code 482."), not
