@@ -2213,7 +2213,8 @@ class AcceptStopsServerTest(unittest.TestCase):
 class LanLimitsTest(unittest.TestCase):
     """Connections from other devices are counted before they get a thread: at most MAX_CONNECTIONS_PER_ADDRESS from
     one device and MAX_LAN_CONNECTIONS from all of them, and each must send its whole request within REQUEST_SECONDS.
-    A full limit makes way by closing the oldest connection that isn't an event stream. This PC is never counted."""
+    A full device makes way with its own oldest connection that isn't an event stream; at the total limit, the device
+    holding the most gives way when it holds more than the newcomer would. This PC is never counted."""
 
     class Sock:
         def __init__(self):
@@ -2245,8 +2246,8 @@ class LanLimitsTest(unittest.TestCase):
 
     def test_one_device_makes_way_with_its_own_oldest_connection(self):
         self.limits(per_address=3, total=200)
+        other, _ = self.connect("192.168.1.6")  # the oldest of all, but another device's
         first, second, third = (self.connect("192.168.1.5")[0] for _ in range(3))
-        other, _ = self.connect("192.168.1.6")
         newest, admitted = self.connect("192.168.1.5")
         self.assertTrue(admitted)
         self.assertEqual(first.shut, [socket.SHUT_RDWR])
@@ -2254,14 +2255,51 @@ class LanLimitsTest(unittest.TestCase):
             self.assertEqual(sock.shut, [])
         self.assertEqual(self.server._per_address, {"192.168.1.5": 3, "192.168.1.6": 1})
 
-    def test_all_devices_together_make_way_with_the_oldest(self):
-        self.limits(per_address=3, total=4)
-        socks = [self.connect(ip)[0] for ip in ("192.168.1.5", "192.168.1.6", "192.168.1.7", "192.168.1.8")]
+    def test_at_the_total_limit_the_device_holding_the_most_makes_way(self):
+        self.limits(per_address=16, total=4)
+        one, = (self.connect("192.168.1.5")[0] for _ in range(1))
+        busy = [self.connect("192.168.1.6")[0] for _ in range(2)]
+        other, _ = self.connect("192.168.1.7")
         newest, admitted = self.connect("192.168.1.9")
         self.assertTrue(admitted)
-        self.assertEqual(socks[0].shut, [socket.SHUT_RDWR])
-        self.assertEqual([s.shut for s in socks[1:]], [[], [], []])
+        self.assertEqual([s.shut for s in busy], [[socket.SHUT_RDWR], []])  # .6 holds the most: its oldest goes
+        self.assertEqual([one.shut, other.shut], [[], []])
+        self.assertEqual(self.server._per_address, {"192.168.1.5": 1, "192.168.1.6": 1, "192.168.1.7": 1, "192.168.1.9": 1})
+        # Now every device holds one: a newcomer is refused rather than pushing out another device's only one.
+        refused, admitted = self.connect("192.168.1.10")
+        self.assertFalse(admitted)
         self.assertEqual(sum(self.server._per_address.values()), 4)
+
+    def test_event_streams_from_many_addresses_never_lock_the_others_out(self):
+        # A device that claims 40 addresses and holds 5 viewer streams on each (waiting to be let in is enough) once
+        # filled the total limit with streams that were never closed, and every other device was refused.
+        self.limits(per_address=16, total=200)
+        streams = {}
+        for n in range(1, 41):
+            ip = f"10.0.0.{n}"
+            streams[ip] = [self.connect(ip)[0] for _ in range(5)]
+            for sock in streams[ip]:
+                self.server.stream_started(sock)
+        phone, admitted = self.connect("192.168.1.50")
+        self.assertTrue(admitted)
+        self.assertEqual(streams["10.0.0.1"][0].shut, [socket.SHUT_RDWR])  # the first busiest device's oldest stream
+        # That address can't take its place back, so the two never push each other out in turn.
+        again, admitted = self.connect("10.0.0.1")
+        self.assertFalse(admitted)
+        self.assertEqual(phone.shut, [])
+        # A phone already watching can still send a message (a second connection of its own).
+        self.server.stream_started(phone)
+        message, admitted = self.connect("192.168.1.50")
+        self.assertTrue(admitted)
+
+    def test_an_idle_connection_makes_way_before_a_reply_being_sent(self):
+        self.limits(per_address=2, total=200)
+        replying, _ = self.connect("192.168.1.5")
+        self.server.request_answered(replying)  # its reply is being sent
+        idle, _ = self.connect("192.168.1.5")  # newer, but has sent nothing yet
+        newest, admitted = self.connect("192.168.1.5")
+        self.assertTrue(admitted)
+        self.assertEqual([replying.shut, idle.shut], [[], [socket.SHUT_RDWR]])
 
     def test_event_streams_are_never_closed_to_make_room(self):
         self.limits(per_address=2, total=200)
